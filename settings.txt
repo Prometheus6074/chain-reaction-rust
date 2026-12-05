@@ -1,0 +1,7 @@
+music=0.5
+sfx=0.55
+low_gfx=false
+shake=true
+skin=0
+colorblind=true
+name=Rust

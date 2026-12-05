@@ -1,0 +1,1504 @@
+mod ai;
+mod game;
+mod icons;
+mod net;
+mod nr;
+mod online;
+mod sound;
+
+use game::{neighbors, Cell, Game};
+use macroquad::prelude::*;
+use net::{Cmd, Evt, Net, PALETTE};
+use nr::{Ability, Flow, Target, Targeting, CHARS, METER_MAX};
+use online::{load_into, serialize, timers_from, TURN_SECS};
+use serde_json::Value;
+use sound::Sfx;
+use std::collections::VecDeque;
+use std::sync::mpsc::{channel, Receiver};
+
+// ---- settings, saved as key=value lines in settings.txt ----
+#[derive(Clone)]
+struct Settings { music: f32, sfx: f32, low_gfx: bool, shake: bool, skin: u8, colorblind: bool, name: String } // skin: 0 glow, 1 flat, 2 number
+impl Settings {
+    fn load() -> Self {
+        let mut s = Settings { music: 0.5, sfx: 0.55, low_gfx: false, shake: true, skin: 0, colorblind: false, name: String::new() };
+        for l in std::fs::read_to_string("settings.txt").unwrap_or_default().lines() {
+            if let Some((k, v)) = l.split_once('=') {
+                match k {
+                    "music" => s.music = v.parse().unwrap_or(s.music).clamp(0., 1.),
+                    "sfx" => s.sfx = v.parse().unwrap_or(s.sfx).clamp(0., 1.),
+                    "low_gfx" => s.low_gfx = v == "true",
+                    "shake" => s.shake = v == "true",
+                    "skin" => s.skin = v.parse().unwrap_or(0).min(2),
+                    "colorblind" => s.colorblind = v == "true",
+                    "name" => s.name = v.trim().to_string(),
+                    _ => {}
+                }
+            }
+        }
+        s
+    }
+    fn save(&self) {
+        let _ = std::fs::write("settings.txt", format!("music={}\nsfx={}\nlow_gfx={}\nshake={}\nskin={}\ncolorblind={}\nname={}\n", self.music, self.sfx, self.low_gfx, self.shake, self.skin, self.colorblind, self.name));
+    }
+}
+
+const COLORS: [u32; 8] = [0xff3355, 0x2a7fff, 0x1fd97a, 0xffcc00, 0xcc44ff, 0x00ddff, 0xff6633, 0xaaff33];
+const NAMES: [&str; 8] = ["Red", "Blue", "Green", "Yellow", "Purple", "Cyan", "Orange", "Lime"];
+const FLY: f64 = 0.155; // same timings as the web version
+const SETTLE: f64 = 0.05;
+const BG: u32 = 0x080810;
+// orb offsets for 1, 2, 3 orbs (from the web version, designed for ~56px cells)
+const ORB_POS: [&[(f32, f32)]; 4] = [&[], &[(0., 0.)], &[(-6., -4.), (6., 4.)], &[(-5., -7.), (7., -1.), (-2., 8.)]];
+
+fn col(hex: u32, a: f32) -> Color {
+    Color::new(((hex >> 16) & 255) as f32 / 255., ((hex >> 8) & 255) as f32 / 255., (hex & 255) as f32 / 255., a)
+}
+
+fn conf() -> Conf {
+    Conf { window_title: "Chain Reaction".into(), window_width: 900, window_height: 820, ..Default::default() }
+}
+
+fn text_c(s: &str, x: f32, y: f32, size: f32, c: Color) {
+    let d = measure_text(s, None, size as u16, 1.0);
+    draw_text(s, x - d.width / 2., y, size, c);
+}
+
+fn button(label: &str, x: f32, y: f32, w: f32, h: f32, c: Color) -> bool {
+    let (mx, my) = mouse_position();
+    let hot = mx >= x && mx <= x + w && my >= y && my <= y + h;
+    draw_rectangle(x, y, w, h, if hot { col(0x1c1c30, 1.) } else { col(0x12121f, 1.) });
+    draw_rectangle_lines(x, y, w, h, 2., c);
+    text_c(label, x + w / 2., y + h / 2. + 7., 24., WHITE);
+    hot && is_mouse_button_pressed(MouseButton::Left)
+}
+
+fn slider(label: &str, x: f32, y: f32, w: f32, v: f32) -> f32 {
+    draw_text(label, x, y, 24., WHITE);
+    let (tx, ty) = (x + 200., y - 8.);
+    draw_rectangle(tx, ty - 2., w, 4., col(0x333355, 1.));
+    draw_circle(tx + w * v, ty, 9., WHITE);
+    let (mx, my) = mouse_position();
+    if is_mouse_button_down(MouseButton::Left) && (my - ty).abs() < 16. && mx >= tx - 8. && mx <= tx + w + 8. { return ((mx - tx) / w).clamp(0., 1.); }
+    v
+}
+
+// ---- audio: looping tracks streamed from disk, 0.6 s crossfade like the web version ----
+const FADE: f64 = 0.6;
+struct Music {
+    _stream: Option<rodio::OutputStream>, handle: Option<rodio::OutputStreamHandle>,
+    cur: Option<(&'static str, Option<rodio::Sink>, f64)>, // track, its sink (None if it failed to load), start time
+    old: Vec<(rodio::Sink, f32, f64)>,                      // fading out: sink, starting volume, start time
+}
+impl Music {
+    fn new() -> Self {
+        match rodio::OutputStream::try_default() {
+            Ok((s, h)) => Music { _stream: Some(s), handle: Some(h), cur: None, old: vec![] },
+            Err(e) => { eprintln!("no audio device: {e}"); Music { _stream: None, handle: None, cur: None, old: vec![] } }
+        }
+    }
+    fn play(&mut self, track: &'static str, now: f64) {
+        if self.cur.as_ref().map_or(false, |c| c.0 == track) { return; }
+        if let Some((_, Some(s), _)) = self.cur.take() { let from = s.volume(); self.old.push((s, from, now)); }
+        let Some(h) = &self.handle else { self.cur = Some((track, None, now)); return };
+        let path = format!("audio/{track}.ogg");
+        let src = std::fs::File::open(&path).map_err(|e| e.to_string())
+            .and_then(|f| rodio::Decoder::new_looped(std::io::BufReader::new(f)).map_err(|e| e.to_string()));
+        let sink = match (src, rodio::Sink::try_new(h)) {
+            (Ok(src), Ok(sink)) => { sink.set_volume(0.); sink.append(src); Some(sink) }
+            (Err(e), _) => { eprintln!("{path}: {e}"); None }
+            (_, Err(e)) => { eprintln!("audio: {e}"); None }
+        };
+        self.cur = Some((track, sink, now)); // set even on failure so it isn't retried every frame
+    }
+    /// Call every frame: applies the crossfade and the music volume setting.
+    fn tick(&mut self, now: f64, vol: f32) {
+        if let Some((_, Some(s), t0)) = &self.cur { s.set_volume(vol * (((now - t0) / FADE) as f32).min(1.)); }
+        self.old.retain(|(s, from, t0)| {
+            let k = ((now - t0) / FADE) as f32;
+            if k >= 1. { s.stop(); false } else { s.set_volume(from * (1. - k)); true }
+        });
+    }
+}
+
+// ---- intro screen: drifting colour blobs, an orb burst and the title ----
+struct IntroOrb { x: f32, y: f32, vx: f32, vy: f32, r: f32, color: u32, born: f64, trail: Vec<(f32, f32)> }
+struct Intro { t0: f64, orbs: Vec<IntroOrb>, leaving: Option<f64> }
+impl Intro {
+    fn new(now: f64, w: f32, h: f32) -> Self {
+        let mut s = (now * 1e6) as u64 | 1;
+        let mut rnd = move || { s ^= s << 13; s ^= s >> 7; s ^= s << 17; (s % 10_000) as f32 / 10_000. };
+        let orbs = (0..26).map(|i| {
+            let ang = i as f32 / 26. * std::f32::consts::TAU + rnd() * 0.4;
+            let sp = 0.6 + rnd() * 1.4;
+            IntroOrb { x: w / 2., y: h / 2., vx: ang.cos() * sp, vy: ang.sin() * sp, r: 7. + rnd() * 9., color: COLORS[i % 8], born: now + rnd() as f64 * 0.6, trail: vec![] }
+        }).collect();
+        Intro { t0: now, orbs, leaving: None }
+    }
+    /// Draws one frame; returns true when it has faded out and the menu should take over.
+    fn frame(&mut self, now: f64, dt: f64, w: f32, h: f32) -> bool {
+        let el = (now - self.t0) as f32;
+        let blobs: [(u32, f32, f32, f32, f32, f32); 5] = [(0xff3355, 0.15, 0.20, 0.38, 0.00018, 0.), (0x2a7fff, 0.78, 0.65, 0.44, 0.00014, 1.3), (0xcc44ff, 0.50, 0.42, 0.36, 0.00020, 2.6), (0x1fd97a, 0.85, 0.18, 0.30, 0.00016, 0.8), (0xffcc00, 0.10, 0.80, 0.32, 0.00012, 4.1)];
+        for (c, bx, by, r, spd, ph) in blobs {
+            let t = now as f32 * 1000. * spd;
+            let (x, y) = (bx * w + (t + ph).sin() * 0.13 * w, by * h + (t * 0.7 + ph).cos() * 0.11 * h);
+            let rad = r * w.min(h) * (1. + 0.06 * (t * 1.3 + ph).sin());
+            for k in 0..10 { let f = 1. - k as f32 / 10.; draw_circle(x, y, rad * f, col(c, 0.16 / 10.)); }
+        }
+        let step = (dt * 60.) as f32;
+        for o in &mut self.orbs {
+            if now < o.born { continue; }
+            let a = (((now - o.born) / 0.4) as f32).min(1.);
+            o.trail.push((o.x, o.y)); if o.trail.len() > 8 { o.trail.remove(0); }
+            o.x += o.vx * step; o.y += o.vy * step; o.vy += 0.012 * step;
+            let n = o.trail.len() as f32;
+            for (i, &(tx, ty)) in o.trail.iter().enumerate() { draw_circle(tx, ty, o.r * 0.5, col(o.color, i as f32 / n * a * 0.22)); }
+            draw_circle(o.x, o.y, o.r * 2.5, col(o.color, a * 0.10));
+            draw_circle(o.x, o.y, o.r * 1.6, col(o.color, a * 0.22));
+            draw_circle(o.x, o.y, o.r, col(o.color, a));
+        }
+        // title: red -> purple -> blue across the letters
+        let fade_in = (el / 0.8).min(1.);
+        let title = "CHAIN REACTION";
+        let size = (w * 0.07).clamp(28., 64.) * 1.6;
+        let widths: Vec<f32> = title.chars().map(|c| measure_text(&c.to_string(), None, size as u16, 1.).width.max(size * 0.3) + size * 0.12).collect();
+        let total: f32 = widths.iter().sum();
+        let mut x = w / 2. - total / 2.;
+        let n = title.chars().count() as f32;
+        for (i, ch) in title.chars().enumerate() {
+            let k = i as f32 / (n - 1.);
+            let (c0, c1, kk) = if k < 0.5 { ((0xff, 0x33, 0x55), (0xcc, 0x44, 0xff), k * 2.) } else { ((0xcc, 0x44, 0xff), (0x2a, 0x7f, 0xff), (k - 0.5) * 2.) };
+            let mix = |a: i32, b: i32| (a as f32 + (b - a) as f32 * kk) / 255.;
+            draw_text(&ch.to_string(), x, h / 2. + size * 0.3, size, Color::new(mix(c0.0, c1.0), mix(c0.1, c1.1), mix(c0.2, c1.2), fade_in));
+            x += widths[i];
+        }
+        if el > 1.0 { text_c("tap to start", w / 2., h / 2. + size * 0.3 + 44., 24., Color::new(1., 1., 1., 0.4 + 0.35 * (el * 2.).sin())); }
+        if self.leaving.is_none() && el > 0.3 && (is_mouse_button_pressed(MouseButton::Left) || get_last_key_pressed().is_some()) { self.leaving = Some(now); }
+        if let Some(t) = self.leaving {
+            let k = (((now - t) / 0.4) as f32).min(1.);
+            draw_rectangle(0., 0., w, h, col(BG, k));
+            return k >= 1.;
+        }
+        false
+    }
+}
+
+// ---- screens ----
+struct Setup { modes: [u8; 8], order: Vec<usize>, size: usize, timed: u32, nuclear: bool } // timed: 0 off, else seconds per player // modes: 0 off, 1 human, 2 AI, 3 hard AI
+
+#[derive(PartialEq, Clone, Copy)]
+enum After { Move, Ability, TurnStart } // what ends the current chain: a move, an ability, or a start-of-round ignite
+struct Tgt { ability: Ability, phase: u8, first: Option<(usize, usize)> }
+
+enum Phase {
+    Idle,
+    Fly { before: Vec<Cell>, ex: Vec<(usize, usize, usize)>, t0: f64 },
+    Settle { t0: f64 },
+    Elim { p: usize, t0: f64 }, // timed-out player's orbs flash and implode
+}
+const ELIM: f64 = 0.6;
+
+struct Play {
+    g: Game,
+    players: Vec<usize>, // slot index per player (colour)
+    ai: Vec<u8>,         // 0 human, 2 AI, 3 hard
+    phase: Phase,
+    job: Option<Receiver<Option<(usize, usize)>>>,
+    ai_ready_at: f64,
+    clocks: Vec<f64>, // seconds left per player; empty = untimed
+    won_sfx: bool,
+    online: Option<OnlineCtx>,
+    inbox: VecDeque<Value>,   // remote states waiting for the board to be at rest
+    discs: VecDeque<usize>,   // players who left
+    remote_final: Option<Value>,
+    mine: bool,               // the move being animated is ours: push the result when it settles
+    last_move: Option<(usize, usize)>,
+    pending_ability: Option<Value>, // sent with the next push so other clients can show the ability
+    cmds: Vec<Cmd>,           // network commands for the main loop to send
+    elim_push: bool,          // push the result when the current Elim animation ends
+    chat: Vec<(String, u32, String, bool)>, // name, colour, text, system
+    chat_open: bool, chat_unread: u32, chat_input: String, chat_focus: &'static str,
+    rematch: Value, my_vote: Option<bool>, vote_deadline: f64, left_during: bool,
+    toast: (String, f64),
+    block: Option<Rect>,      // screen area covered by the chat panel (ignore board clicks there)
+    start_clock: f64,
+    leave: bool,
+    after: After,
+    ambient: (u32, f32, f64),          // glow colour, strength, start time
+    gain: Option<(usize, i32)>,        // live "+N" for the mover
+    gain_commit: Option<(usize, i32, f64)>,
+    orbs_before: i32,
+    targeting: Option<Tgt>,
+    flashes: Vec<(usize, f64, u32)>, // cell index, start time, colour: ability impact rings
+    pops: Vec<(usize, f64, u32)>,    // exploding cells: brightness flash + ripple (as in the web version)
+    pings: Vec<(usize, f64)>,        // cells that just received orbs: faint white flash
+    seq: i64,
+    deadline: f64,
+    notice: String,
+}
+
+struct OnlineCtx { me: usize, uid: String, host: bool, names: Vec<String> }
+
+impl Play {
+    fn new(s: &Setup) -> Self {
+        let mut g = Game::new(s.size, s.size, s.order.len());
+        if s.nuclear { g.enable_nr(s.order.clone()); } // character = colour slot
+        Play {
+            g,
+            players: s.order.clone(),
+            ai: s.order.iter().map(|&i| s.modes[i]).map(|m| if m >= 2 { m } else { 0 }).collect(),
+            phase: Phase::Idle, job: None, ai_ready_at: 0., won_sfx: false,
+            online: None, inbox: VecDeque::new(), discs: VecDeque::new(), remote_final: None, mine: false,
+            last_move: None, pending_ability: None, cmds: vec![], seq: 0, deadline: 0., notice: String::new(),
+            elim_push: false, chat: vec![], chat_open: false, chat_unread: 0, chat_input: String::new(), chat_focus: "",
+            rematch: Value::Null, my_vote: None, vote_deadline: 0., left_during: false, toast: (String::new(), 0.), block: None, start_clock: 0., leave: false, after: After::Move, ambient: (0, 0., -10.), gain: None, gain_commit: None, orbs_before: 0, targeting: None, flashes: vec![], pops: vec![], pings: vec![],
+            clocks: if s.timed > 0 { vec![s.timed as f64; s.order.len()] } else { vec![] },
+        }
+    }
+    fn new_online(room: &Value, me: usize, uid: &str, host: bool, now: f64) -> Self {
+        let cfg = &room["config"];
+        let (rows, cols) = (cfg["rows"].as_u64().unwrap_or(8) as usize, cfg["cols"].as_u64().unwrap_or(8) as usize);
+        let colors: Vec<usize> = net::items(&cfg["playerColors"]).iter().enumerate()
+            .map(|(i, c)| PALETTE.iter().position(|p| Some(*p) == c.as_str()).unwrap_or(i)).collect();
+        let n = net::items(&room["state"]["orbCount"]).len().max(colors.len()).max(2);
+        let names: Vec<String> = (0..n).map(|i| net::items(&cfg["playerNames"]).get(i).and_then(|v| v.as_str().map(String::from)).unwrap_or_else(|| NAMES[i % 8].to_string())).collect();
+        let mut g = Game::new(rows, cols, n);
+        if cfg["nuclearMode"] == true {
+            g.enable_nr((0..n).map(|i| colors.get(i).copied().unwrap_or(i)).collect());
+        }
+        load_into(&mut g, &room["state"]);
+        let start_clock = cfg["timedSeconds"].as_f64().unwrap_or(60.);
+        let clocks = if cfg["timedMode"] == true {
+            timers_from(&room["state"]).unwrap_or_else(|| vec![cfg["timedSeconds"].as_f64().unwrap_or(60.); n])
+        } else { vec![] };
+        let chat = names.iter().map(|nm| (String::new(), 0xffffff, format!("{nm} joined the game."), true)).collect();
+        Play {
+            g, players: (0..n).map(|i| colors.get(i).copied().unwrap_or(i)).collect(), ai: vec![0; n],
+            phase: Phase::Idle, job: None, ai_ready_at: 0., clocks, won_sfx: false,
+            online: Some(OnlineCtx { me, uid: uid.to_string(), host, names }),
+            inbox: VecDeque::new(), discs: VecDeque::new(), remote_final: None, mine: false,
+            last_move: None, pending_ability: None, cmds: vec![], seq: room["state"]["moveSeq"].as_i64().unwrap_or(1),
+            deadline: now + TURN_SECS, notice: String::new(),
+            elim_push: false, chat, chat_open: false, chat_unread: 0, chat_input: String::new(), chat_focus: "",
+            rematch: Value::Null, my_vote: None, vote_deadline: 0., left_during: false, toast: (String::new(), 0.), block: None, start_clock, leave: false, after: After::Move, ambient: (0, 0., -10.), gain: None, gain_commit: None, orbs_before: 0, targeting: None, flashes: vec![], pops: vec![], pings: vec![],
+        }
+    }
+    fn color(&self, p: usize) -> u32 { COLORS[self.players[p]] }
+    fn my_turn(&self) -> bool { self.online.as_ref().map_or(true, |o| o.me == self.g.current) }
+    fn push_state(&mut self, mv: Option<(usize, usize)>) {
+        let ability = self.pending_ability.take();
+        if let Some(o) = &self.online {
+            self.seq += 1;
+            self.cmds.push(Cmd::Push(serialize(&self.g, self.seq, &o.uid, mv, &self.clocks, ability.as_ref())));
+        }
+    }
+    fn load_state(&mut self, d: &Value) {
+        load_into(&mut self.g, d);
+        if !self.clocks.is_empty() { if let Some(t) = timers_from(d) { if t.len() == self.clocks.len() { self.clocks = t; } } }
+    }
+    fn say(&mut self, text: String) { self.chat.push((String::new(), 0xffffff, text, true)); if !self.chat_open { self.chat_unread += 1; } }
+
+    // ---- rematch ----
+    fn vote(&mut self, yes: bool) {
+        if let Some(o) = &self.online { self.my_vote = Some(yes); self.cmds.push(Cmd::Vote { idx: o.me, yes }); }
+    }
+    fn on_rematch(&mut self, v: Value, now: f64) {
+        let n = self.players.len();
+        let votes: Vec<Value> = net::items(&v);
+        let count = votes.iter().filter(|x| !x.is_null()).count();
+        if let Some(i) = votes.iter().position(|x| x == "no") {
+            let name = self.online.as_ref().map_or(String::new(), |o| o.names.get(i).cloned().unwrap_or_default());
+            self.toast = (format!("{name} declined the rematch."), now + 3.5);
+            self.cmds.push(Cmd::ClearRematch);
+            self.rematch = Value::Null; self.my_vote = None; self.vote_deadline = 0.;
+        } else if count >= n && count > 0 {
+            self.cmds.push(Cmd::ClearRematch);
+            self.rematch = Value::Null; self.my_vote = None; self.vote_deadline = 0.;
+            if self.online.as_ref().map_or(false, |o| o.host) && self.g.over { self.do_rematch(now); }
+        } else {
+            if v.is_null() { self.my_vote = None; }
+            else if self.vote_deadline == 0. { self.vote_deadline = now + 10.; }
+            self.rematch = v;
+        }
+    }
+    fn reset_board(&mut self, now: f64) {
+        let (rows, cols, n) = (self.g.rows, self.g.cols, self.players.len());
+        let chars = self.g.nr.as_ref().map(|nr| nr.chars.clone());
+        self.g = Game::new(rows, cols, n);
+        if let Some(c) = chars { self.g.enable_nr(c); }
+        self.phase = Phase::Idle; self.won_sfx = false; self.inbox.clear(); self.discs.clear(); self.remote_final = None;
+        self.mine = false; self.deadline = now + TURN_SECS; self.vote_deadline = 0.; self.my_vote = None; self.rematch = Value::Null;
+        self.notice.clear();
+    }
+    fn do_rematch(&mut self, now: f64) { // host only
+        let secs = self.clocks.first().map(|_| 0.).is_some();
+        let _ = secs;
+        self.reset_board(now);
+        if !self.clocks.is_empty() { let full = self.start_clock; self.clocks = vec![full; self.players.len()]; }
+        self.seq += 1;
+        if let Some(o) = &self.online {
+            let mut st = serialize(&self.g, self.seq, &o.uid, None, &self.clocks, None);
+            st["rematch"] = Value::Bool(true);
+            self.cmds.push(Cmd::Push(st));
+        }
+    }
+    fn apply_rematch(&mut self, d: &Value, now: f64) { // guests
+        self.reset_board(now);
+        self.seq = self.seq.max(d["moveSeq"].as_i64().unwrap_or(0));
+        self.load_state(d);
+    }
+
+    fn start_wave(&mut self, now: f64, sfx: &mut Sfx) {
+        let before = self.g.grid.clone();
+        match self.g.step() {
+            Some(ex) => {
+                sfx.explode();
+                for &(r, c, o) in &ex {
+                    self.pops.push((r * self.g.cols + c, now, COLORS[self.players[o.min(self.players.len() - 1)]]));
+                    for (nr_, nc_) in neighbors(self.g.rows, self.g.cols, r, c) { self.pings.push((nr_ * self.g.cols + nc_, now)); }
+                }
+                let cur = self.g.current;
+                self.ambient = (COLORS[self.players[cur]], (0.04 + (self.g.combo as f32 + ex.len() as f32) * 0.025).min(0.18), now);
+                if self.after != After::TurnStart { self.gain = Some((cur, self.g.orbs[cur] - self.orbs_before)); }
+                self.phase = Phase::Fly { before, ex, t0: now }
+            }
+            None => {
+                match self.after {
+                    After::Move => self.g.end_turn(),
+                    After::Ability => self.g.finish_ability_turn(),
+                    After::TurnStart => { self.g.check_win(); }
+                }
+                // Nuclear Reaction: ignite marks can explode at the start of a round
+                if self.after != After::TurnStart && self.g.nr.is_some() && !self.g.pending.is_empty() && !self.g.over {
+                    self.after = After::TurnStart;
+                    return self.start_wave(now, sfx);
+                }
+                self.after = After::Move;
+                if let Some((p, g)) = self.gain.take() { if g > 0 { self.gain_commit = Some((p, g, now)); } }
+                self.phase = Phase::Idle; self.ai_ready_at = now; self.deadline = now + TURN_SECS;
+                if let Some(d) = self.remote_final.take() { // reconcile to the sender's final board, like the web client
+                    self.load_state(&d);
+                } else if self.mine {
+                    let mv = self.last_move.take();
+                    self.push_state(mv);
+                }
+                self.mine = false;
+            }
+        }
+    }
+
+    // ---- Nuclear Reaction: abilities ----
+    fn card_click(&mut self, i: usize, now: f64, sfx: &mut Sfx) {
+        if self.g.nr.is_none() || self.g.over || !matches!(self.phase, Phase::Idle) { return; }
+        if let Some(t) = &self.targeting {
+            if i == self.g.current { self.targeting = None; return; } // clicking your own card cancels
+            if t.ability.targeting() == Targeting::Player && i != self.g.current && !self.g.eliminated[i] {
+                let a = t.ability;
+                self.targeting = None;
+                self.run_ability(a, Target { player: Some(i), ..Default::default() }, now, sfx);
+            }
+            return;
+        }
+        if i != self.g.current || !self.my_turn() || self.ai[i] != 0 || !self.g.can_activate(i) { return; }
+        let a = self.g.current_ability(i).unwrap();
+        if a.targeting() == Targeting::None { self.run_ability(a, Target::default(), now, sfx); }
+        else { self.targeting = Some(Tgt { ability: a, phase: 1, first: None }); }
+    }
+
+    fn run_ability(&mut self, a: Ability, t: Target, now: f64, sfx: &mut Sfx) {
+        let before = self.g.grid.clone();
+        let cur = self.g.current;
+        let Ok(flow) = self.g.activate(a, t) else { return };
+        sfx.ability(a);
+        let c = COLORS[self.players[cur]];
+        for (i, (b, a2)) in before.iter().zip(self.g.grid.iter()).enumerate() { if b != a2 { self.flashes.push((i, now, c)); } }
+        if let Some((r, cc)) = t.cell { self.flashes.push((r * self.g.cols + cc, now, c)); }
+        self.orbs_before = self.g.orbs[cur];
+        self.mine = self.online.is_some();
+        self.last_move = None; // abilities are sent as state updates tagged with pendingAbility, not as moves
+        self.pending_ability = Some(serde_json::json!({
+            "playerIdx": cur, "abilId": a.id(),
+            "target": match (t.cell, t.player) { (Some((r, c)), _) => serde_json::json!({ "r": r, "c": c }), (_, Some(p)) => serde_json::json!({ "targetPlayer": p }), _ => Value::Null },
+            "secondTarget": t.second.map(|(r, c)| serde_json::json!({ "r": r, "c": c })),
+        }));
+        match flow {
+            Flow::Chain => { self.after = After::Ability; self.start_wave(now, sfx); }
+            Flow::Finish => { self.after = After::Ability; self.start_wave(now, sfx); } // no waves pending: goes straight to finishing
+            Flow::KeepTurn => { self.deadline = now + TURN_SECS; self.mine = false; if self.online.is_some() { self.push_state(None); } }
+        }
+    }
+
+    fn target_click(&mut self, r: usize, c: usize, now: f64, sfx: &mut Sfx) {
+        let Some(t) = &mut self.targeting else { return };
+        let (a, phase) = (t.ability, t.phase);
+        let cur = self.g.current;
+        if a.targeting() == Targeting::Player || !self.g.target_valid(a, cur, phase, r, c) { return; }
+        if matches!(a.targeting(), Targeting::Cell2Own | Targeting::Cell2Any) && phase == 1 {
+            t.first = Some((r, c)); t.phase = 2;
+            return;
+        }
+        let first = t.first;
+        self.targeting = None;
+        self.run_ability(a, Target { cell: Some((r, c)), second: first, player: None }, now, sfx);
+    }
+
+    fn play_move(&mut self, r: usize, c: usize, now: f64, sfx: &mut Sfx) {
+        let before_orbs = self.g.orbs[self.g.current];
+        if self.g.place(r, c) {
+            self.orbs_before = before_orbs;
+            self.mine = self.online.is_some() && self.remote_final.is_none();
+            self.last_move = Some((r, c));
+            if self.g.at(r, c).count < self.g.crit(r, c) { sfx.place(); }
+            self.start_wave(now, sfx);
+        }
+    }
+
+    fn update(&mut self, now: f64, dt: f64, board: Rect, sfx: &mut Sfx) {
+        self.flashes.retain(|f| now - f.1 < 0.7);
+        self.pops.retain(|f| now - f.1 < 0.4);
+        self.pings.retain(|f| now - f.1 < 0.25);
+        if self.g.over && !self.won_sfx && matches!(self.phase, Phase::Idle) { self.won_sfx = true; sfx.win(); }
+        if self.online.is_some() && matches!(self.phase, Phase::Idle) && !self.g.over {
+            if let Some(p) = self.discs.pop_front() {
+                if !self.g.eliminated[p] { self.elim_push = self.online.as_ref().map_or(false, |o| o.host); self.phase = Phase::Elim { p, t0: now }; return; }
+            } else if self.remote_final.is_none() {
+                if let Some(d) = self.inbox.pop_front() {
+                    self.seq = self.seq.max(d["moveSeq"].as_i64().unwrap_or(0));
+                    let mv = (d["move"]["r"].as_u64(), d["move"]["c"].as_u64());
+                    match mv {
+                        (Some(r), Some(c)) if self.g.legal(r as usize, c as usize) => {
+                            self.remote_final = Some(d);
+                            self.play_move(r as usize, c as usize, now, sfx);
+                        }
+                        _ => {
+                            let before = self.g.grid.clone();
+                            self.load_state(&d);
+                            self.deadline = now + TURN_SECS;
+                            if let Some(pi) = d["pendingAbility"]["playerIdx"].as_u64() {
+                                if let Some(a) = nr::Ability::from_id(d["pendingAbility"]["abilId"].as_str().unwrap_or("")) { sfx.ability(a); }
+                                let c = COLORS[self.players[(pi as usize).min(self.players.len() - 1)]];
+                                for (i, (b, a2)) in before.iter().zip(self.g.grid.iter()).enumerate() { if b != a2 { self.flashes.push((i, now, c)); } }
+                                if let (Some(r), Some(cc)) = (d["pendingAbility"]["target"]["r"].as_u64(), d["pendingAbility"]["target"]["c"].as_u64()) {
+                                    self.flashes.push((r as usize * self.g.cols + cc as usize, now, c));
+                                }
+                                self.notice = format!("{} used {}", self.online.as_ref().map_or(String::new(), |o| o.names[(pi as usize).min(o.names.len() - 1)].clone()),
+                                    nr::Ability::from_id(d["pendingAbility"]["abilId"].as_str().unwrap_or("")).map_or("an ability", |a| a.name()));
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+            // 30 s turn limit: a random move is forced on our own turn (same as the web version)
+            if self.my_turn() && now > self.deadline {
+                let me = self.g.current;
+                let cells: Vec<(usize, usize)> = (0..self.g.rows * self.g.cols).map(|i| (i / self.g.cols, i % self.g.cols)).collect();
+                let owned: Vec<_> = cells.iter().copied().filter(|&(r, c)| self.g.at(r, c).owner == me as i8 && self.g.legal(r, c)).collect();
+                let pool = if owned.is_empty() { cells.into_iter().filter(|&(r, c)| self.g.at(r, c).owner == -1 && self.g.legal(r, c)).collect() } else { owned };
+                if !pool.is_empty() {
+                    let (r, c) = pool[(now * 1000.) as usize % pool.len()];
+                    let nm = self.online.as_ref().map(|o| o.names[o.me].clone()).unwrap_or_default();
+                    self.cmds.push(Cmd::Chat(serde_json::json!({ "system": true, "text": format!("{nm} ran out of time - move was forced.") })));
+                    self.play_move(r, c, now, sfx);
+                    return;
+                }
+            }
+        }
+        // clock runs for the current player while the board is at rest
+        if !self.clocks.is_empty() && !self.g.over && matches!(self.phase, Phase::Idle) {
+            let cur = self.g.current;
+            self.clocks[cur] -= dt;
+            if self.clocks[cur] <= 0. {
+                self.clocks[cur] = 0.;
+                // online: only the player whose clock ran out removes themselves, then pushes the result
+                if self.online.as_ref().map_or(true, |o| o.me == cur) {
+                    self.job = None; self.elim_push = self.online.is_some();
+                    self.phase = Phase::Elim { p: cur, t0: now }; return;
+                }
+            }
+        }
+        match &self.phase {
+            Phase::Elim { p, t0 } if now - t0 >= ELIM => {
+                self.g.eliminate(*p);
+                self.phase = Phase::Idle;
+                self.ai_ready_at = now;
+                self.deadline = now + TURN_SECS;
+                if self.elim_push { self.push_state(None); }
+                self.elim_push = false;
+            }
+            Phase::Fly { t0, .. } if now - t0 >= FLY => self.phase = Phase::Settle { t0: now },
+            Phase::Settle { t0 } if now - t0 >= SETTLE => self.start_wave(now, sfx),
+            Phase::Idle if !self.g.over => {
+                let cur = self.g.current;
+                if self.ai[cur] != 0 {
+                    if self.job.is_none() && now >= self.ai_ready_at {
+                        let (tx, rx) = channel();
+                        let (g, hard) = (self.g.clone(), self.ai[cur] == 3);
+                        std::thread::spawn(move || { let _ = tx.send(ai::pick_move(&g, cur, hard)); });
+                        self.job = Some(rx);
+                    }
+                    if let Some(rx) = &self.job {
+                        if let Ok(m) = rx.try_recv() {
+                            self.job = None;
+                            if let Some((r, c)) = m { self.play_move(r, c, now, sfx); }
+                            else if !self.g.over { self.g.end_turn(); self.ai_ready_at = now; self.deadline = now + TURN_SECS; } // nothing playable (all frozen): skip
+                        }
+                    }
+                } else if self.my_turn() && is_mouse_button_pressed(MouseButton::Left) && !self.block.map_or(false, |b| b.contains(mouse_position().into())) {
+                    let (mx, my) = mouse_position();
+                    let cs = board.w / self.g.cols as f32;
+                    if board.contains(vec2(mx, my)) {
+                        let (c, r) = (((mx - board.x) / cs) as usize, ((my - board.y) / cs) as usize);
+                        let (r, c) = (r.min(self.g.rows - 1), c.min(self.g.cols - 1));
+                        if self.targeting.is_some() { self.target_click(r, c, now, sfx); } else { self.play_move(r, c, now, sfx); }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn undo(&mut self) {
+        if !matches!(self.phase, Phase::Idle) || self.job.is_some() { return; }
+        self.targeting = None;
+        self.g.undo();
+        while self.ai[self.g.current] != 0 && self.g.undo() {} // land on a human turn
+        self.g.over = false;
+    }
+
+    fn draw(&self, now: f64, mut board: Rect, st: &Settings) {
+        let g = &self.g;
+        if st.shake && !st.low_gfx {
+            if let Phase::Fly { ex, t0, .. } = &self.phase {
+                let t = ((now - t0) / FLY) as f32;
+                let amp = ((g.combo as f32) * 0.8 + ex.len() as f32 * 0.3).min(6.) * (1. - t).max(0.);
+                board.x += (now as f32 * 90.).sin() * amp;
+                board.y += (now as f32 * 70.).cos() * amp;
+            }
+        }
+        let cs = board.w / g.cols as f32;
+        let shown: &Vec<Cell> = if let Phase::Fly { before, .. } = &self.phase { before } else { &g.grid };
+        let cur = self.color(g.current);
+        for r in 0..g.rows {
+            for c in 0..g.cols {
+                let (x, y) = (board.x + c as f32 * cs, board.y + r as f32 * cs);
+                draw_rectangle(x, y, cs, cs, col(0x090914, 1.));
+                draw_rectangle_lines(x, y, cs, cs, 2., col(cur, if g.over { 0.15 } else { 0.55 }));
+                if let Some(nr) = &g.nr {
+                    let nc = nr.cells[r * g.cols + c];
+                    if nc.frozen > 0 {
+                        draw_rectangle(x + 1., y + 1., cs - 2., cs - 2., col(0x66ddff, 0.22));
+                        draw_rectangle_lines(x + 2., y + 2., cs - 4., cs - 4., 3., col(0x66ddff, 0.9));
+                        draw_text(&format!("{}", nc.frozen), x + 6., y + 16., 18., col(0xaaeeff, 1.));
+                    }
+                    if nc.ignite > 0 {
+                        draw_rectangle_lines(x + 2., y + 2., cs - 4., cs - 4., 3., col(0xff7a1a, 0.6 + 0.4 * ((now as f32 * 6.).sin() * 0.5 + 0.5)));
+                        draw_text(&format!("{}", nc.ignite), x + cs - 16., y + cs - 8., 18., col(0xffaa55, 1.));
+                    }
+                    if nc.backdraft >= 0 { draw_circle_lines(x + cs - 12., y + 12., 6., 2., col(COLORS[self.players[nc.backdraft as usize]], 1.)); }
+                    if nc.infect >= 0 { draw_circle(x + 12., y + cs - 12., 5., col(COLORS[self.players[nc.infect as usize]], 1.)); }
+                }
+                if let (Some(t), Phase::Idle) = (&self.targeting, &self.phase) {
+                    if t.ability.targeting() != Targeting::Player && g.target_valid(t.ability, g.current, t.phase, r, c) {
+                        draw_rectangle(x, y, cs, cs, col(cur, 0.14));
+                    }
+                    if t.first == Some((r, c)) { draw_rectangle_lines(x + 3., y + 3., cs - 6., cs - 6., 3., WHITE); }
+                }
+                let cell = shown[r * g.cols + c];
+                let crit = g.crit(r, c);
+                // like the web version: a cell at critical mass is drawn with what will remain after it explodes
+                let count = if cell.count >= crit { cell.count - crit } else { cell.count };
+                if count == 0 { continue; }
+                let oc = self.color(cell.owner as usize);
+                let k = cs / 56.;
+                let (cx, cy) = (x + cs / 2., y + cs / 2.);
+                let near_raw = count + 1 == crit; // one orb from exploding
+                let near = near_raw && !st.low_gfx;
+                let quiver = if near { 1.6 } else { 0.0 };
+                let mut fade = 1.0;
+                let mut scale = 1.0;
+                if let Phase::Elim { p, t0 } = &self.phase {
+                    if cell.owner as usize == *p {
+                        let t = ((now - t0) / ELIM) as f32;
+                        fade = if ((t * 8.) as i32) % 2 == 0 { 1.0 } else { 0.35 };
+                        scale = 1. - t * t;
+                    }
+                }
+                if st.colorblind {
+                    // web colourblind mode: no orbs at all, just the player's icon (+ "xN" for 2 or more),
+                    // breathing gently, and marching ants round a cell that is one orb from exploding
+                    let t = now as f32;
+                    let br = if st.low_gfx { 0. } else { pulse(t, 2.8, 0.) };
+                    let (sc, al) = (scale * (1. + 0.12 * br), (0.72 + 0.28 * br) * fade);
+                    let ccol = |a: f32| col(oc, a);
+                    let slot = self.players[cell.owner as usize];
+                    if count > 1 {
+                        let isz = cs * 0.38 * sc;
+                        let fs = (cs * 0.17 * sc).max(9.);
+                        let label = format!("x{count}");
+                        let lw = measure_text(&label, None, fs as u16, 1.).width;
+                        let gw = isz + 2. + lw;
+                        let gx = cx - gw / 2.;
+                        icons::draw(slot, gx + isz / 2., cy, isz, ccol(al));
+                        draw_text(&label, gx + isz + 2. + 1., cy + fs * 0.36 + 1., fs, ccol(al * 0.3));
+                        draw_text(&label, gx + isz + 2., cy + fs * 0.36, fs, ccol(al));
+                    } else {
+                        icons::draw(slot, cx, cy, cs * 0.52 * sc, ccol(al));
+                    }
+                    if near_raw {
+                        let phase = if st.low_gfx { 0. } else { (t / 0.4).fract() * 12. };
+                        icons::marching_border(x, y, cs, cs, ccol(fade), phase);
+                    }
+                    continue;
+                }
+                if st.skin == 2 {
+                    text_c(&count.to_string(), cx, cy + cs * 0.17, cs * 0.55 * scale, col(oc, fade));
+                    continue;
+                }
+                let t = now as f32;
+                // critical cells (one orb from exploding) shake hard; the web's 2.5 px is scaled up to our bigger cells
+                let (sx, sy) = if near { let (a, b) = crit_shake(t); let s = (cs / 40.).max(1.); (a * s, b * s) } else { (0., 0.) };
+                // the web spins the whole ring of orbs: 4 s per turn, 1.6 s when one orb from exploding
+                let ang = if st.low_gfx { 0. } else { t * std::f32::consts::TAU / if near { 1.6 } else { 4.0 } };
+                let (sn, cn) = ang.sin_cos();
+                for (i, (dx, dy)) in ORB_POS[(count as usize).min(3)].iter().enumerate() {
+                    let (rx, ry) = (dx * cn - dy * sn, dx * sn + dy * cn);
+                    let tt = now as f32 * 3.0 + (r * 7 + c * 3 + i) as f32; // the gentle drift every orb has
+                    let (wx, wy) = if st.low_gfx { (0., 0.) } else { (tt.sin() * (1.0 + quiver), (tt * 1.3).cos() * (1.0 + quiver)) };
+                    let wob = if st.low_gfx { 1. } else if near { 1. + 0.28 * pulse(t, 0.55, 0.) } else { 1. + 0.18 * pulse(t, 2.4, [0., 0.2, 0.4][i.min(2)]) };
+                    orb(cx + (rx + wx) * k + sx, cy + (ry + wy) * k + sy, cs * 0.17 * scale * wob, oc, fade, st);
+                }
+            }
+        }
+        for &(i, t0) in &self.pings { // cellping: faint white wash that fades in 0.2 s
+            let k = 1. - ((now - t0) / 0.2) as f32;
+            if k > 0. { draw_rectangle(board.x + (i % g.cols) as f32 * cs, board.y + (i / g.cols) as f32 * cs, cs, cs, Color::new(1., 1., 1., 0.10 * k)); }
+        }
+        for &(i, t0, c) in &self.pops {
+            let (x, y) = (board.x + (i % g.cols) as f32 * cs, board.y + (i / g.cols) as f32 * cs);
+            let age = (now - t0) as f32;
+            if age < 0.22 { // cellpop: brightness 1 -> 2.5 (at 45 %) -> 1
+                let u = age / 0.22;
+                let f = if u < 0.45 { u / 0.45 } else { (1. - u) / 0.55 };
+                draw_rectangle(x, y, cs, cs, Color::new(1., 1., 1., 0.30 * f));
+            }
+            if !st.low_gfx && age < 0.38 { // ripple: 45 % of the cell, grows to 4.5x while fading
+                let u = age / 0.38;
+                let e = 1. - (1. - u) * (1. - u);
+                let rad = cs * 0.45 / 2. * 4.5 * e;
+                draw_circle(x + cs / 2., y + cs / 2., rad, col(c, 0.27 * (1. - u)));
+                draw_circle_lines(x + cs / 2., y + cs / 2., rad, 1.5, col(c, 1. - u));
+            }
+        }
+        if let (Some(t), Phase::Idle) = (&self.targeting, &self.phase) {
+            let (mx, my) = mouse_position();
+            if board.contains(vec2(mx, my)) && t.ability.targeting() != Targeting::Player {
+                let (hc, hr) = ((((mx - board.x) / cs) as usize).min(g.cols - 1), (((my - board.y) / cs) as usize).min(g.rows - 1));
+                if g.target_valid(t.ability, g.current, t.phase, hr, hc) {
+                    let mut area: Vec<(usize, usize)> = vec![(hr, hc)];
+                    match t.ability {
+                        Ability::CarpetBomb => area = (0..g.cols).map(|c| (hr, c)).collect(),
+                        Ability::TidalWave => area = (0..g.rows).map(|r| (r, hc)).collect(),
+                        Ability::Overgrowth => area = (0..9).map(|k| (hr as i32 + k / 3 - 1, hc as i32 + k % 3 - 1)).filter(|&(r, c)| r >= 0 && c >= 0 && (r as usize) < g.rows && (c as usize) < g.cols).map(|(r, c)| (r as usize, c as usize)).collect(),
+                        Ability::VoidRift | Ability::Corrode | Ability::Ember => area = (0..4).map(|k| (hr + k / 2, hc + k % 2)).filter(|&(r, c)| r < g.rows && c < g.cols).collect(),
+                        Ability::Permafrost => { area.extend(neighbors(g.rows, g.cols, hr, hc)); }
+                        _ => {}
+                    }
+                    for (r, c) in area { draw_rectangle(board.x + c as f32 * cs, board.y + r as f32 * cs, cs, cs, Color::new(1., 1., 1., 0.16)); }
+                }
+            }
+        }
+        for &(i, t0, c) in &self.flashes {
+            let age = ((now - t0) / 0.6) as f32;
+            if age >= 1. { continue; }
+            let (r, cc) = (i / g.cols, i % g.cols);
+            let (x, y) = (board.x + (cc as f32 + 0.5) * cs, board.y + (r as f32 + 0.5) * cs);
+            draw_circle_lines(x, y, cs * (0.2 + age * 0.9), 3., col(c, 1. - age));
+        }
+        if let Phase::Fly { ex, t0, .. } = &self.phase {
+            let t = (((now - t0) / FLY) as f32).clamp(0., 1.);
+            let e = 1. - (1. - t) * (1. - t); // ease-out
+            for &(r, c, owner) in ex {
+                let (sx, sy) = (board.x + (c as f32 + 0.5) * cs, board.y + (r as f32 + 0.5) * cs);
+                for (nr, nc) in neighbors(g.rows, g.cols, r, c) {
+                    let (dx, dy) = (board.x + (nc as f32 + 0.5) * cs, board.y + (nr as f32 + 0.5) * cs);
+                    orb(sx + (dx - sx) * e, sy + (dy - sy) * e, cs * 0.17 * (1. + 0.25 * t), self.color(owner), 1.0, st);
+                }
+            }
+        }
+    }
+}
+
+/// Small white icon on a player card (colourblind mode).
+fn draw_icon(slot: usize, x: f32, y: f32, s: f32, a: f32) { icons::draw(slot, x, y, s * 2.2, Color::new(1., 1., 1., a)); }
+
+/// The web's critShake keyframes: a 0.45 s loop through five jerks of up to 2.5 px, eased between points.
+fn crit_shake(t: f32) -> (f32, f32) {
+    const PTS: [(f32, f32); 6] = [(0., 0.), (-2.5, -1.5), (2., 1.), (-1.5, 2.), (1.5, -2.), (0., 0.)];
+    let u = (t % 0.45) / 0.45 * 5.;
+    let (i, f) = ((u as usize).min(4), u.fract());
+    let e = f * f * (3. - 2. * f); // ease-in-out
+    (PTS[i].0 + (PTS[i + 1].0 - PTS[i].0) * e, PTS[i].1 + (PTS[i + 1].1 - PTS[i].1) * e)
+}
+
+/// 0 -> 1 -> 0 once per `period`, eased like `ease-in-out` (the web's orb pulse).
+fn pulse(t: f32, period: f32, offset: f32) -> f32 {
+    0.5 - 0.5 * (std::f32::consts::TAU * (t - offset) / period).cos()
+}
+
+fn orb(x: f32, y: f32, r: f32, hex: u32, a: f32, st: &Settings) {
+    if st.skin == 0 && !st.low_gfx {
+        draw_circle(x, y, r * 1.9, col(hex, 0.10 * a));
+        draw_circle(x, y, r * 1.4, col(hex, 0.22 * a));
+    }
+    draw_circle(x, y, r, col(hex, a));
+    if st.skin == 0 && !st.low_gfx { draw_circle(x - r * 0.3, y - r * 0.3, r * 0.35, Color::new(1., 1., 1., 0.35 * a)); }
+}
+
+fn field(id: &'static str, label: &str, x: f32, y: f32, w: f32, buf: &mut String, focus: &mut &'static str, typed: &[char], max: usize, upper: bool) {
+    let (mx, my) = mouse_position();
+    let hot = mx >= x && mx <= x + w && my >= y && my <= y + 40.;
+    if hot && is_mouse_button_pressed(MouseButton::Left) { *focus = id; }
+    let on = *focus == id;
+    if on {
+        for &c in typed { if buf.chars().count() < max { buf.push(if upper { c.to_ascii_uppercase() } else { c }); } }
+        if is_key_pressed(KeyCode::Backspace) { buf.pop(); }
+    }
+    draw_text(label, x, y - 8., 20., GRAY);
+    draw_rectangle(x, y, w, 40., col(0x12121f, 1.));
+    draw_rectangle_lines(x, y, w, 40., 2., if on { WHITE } else { GRAY });
+    let cursor = if on && (get_time() * 2.) as i64 % 2 == 0 { "|" } else { "" };
+    draw_text(&format!("{buf}{cursor}"), x + 10., y + 28., 26., WHITE);
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Stage { Name, Menu, Create, Join, Waiting }
+
+struct OnlineUi {
+    stage: Stage, focus: &'static str,
+    code: String, pw: String, name: String,
+    size: usize, players: usize, timed: u32, nuclear: bool,
+    status: String, busy: bool,
+    room: Value, room_code: String, slot: usize, host: bool,
+}
+impl OnlineUi {
+    fn new(name: &str) -> Self {
+        OnlineUi {
+            stage: if name.is_empty() { Stage::Name } else { Stage::Menu }, focus: "",
+            code: String::new(), pw: String::new(), name: name.to_string(), size: 8, players: 2, timed: 0, nuclear: false,
+            status: String::new(), busy: false, room: Value::Null, room_code: String::new(), slot: 0, host: false,
+        }
+    }
+}
+
+fn wrap(text: &str, size: u16, maxw: f32) -> Vec<String> {
+    let mut lines = vec![]; let mut cur = String::new();
+    for word in text.split_whitespace() {
+        let t = if cur.is_empty() { word.to_string() } else { format!("{cur} {word}") };
+        if measure_text(&t, None, size, 1.0).width > maxw && !cur.is_empty() { lines.push(std::mem::take(&mut cur)); cur = word.to_string(); } else { cur = t; }
+    }
+    if !cur.is_empty() || lines.is_empty() { lines.push(cur); }
+    lines
+}
+
+fn hex_color(s: &str) -> Color { col(u32::from_str_radix(s.trim_start_matches('#'), 16).unwrap_or(0xffffff), 1.) }
+
+enum Screen { Intro(Box<Intro>), Menu, Game(Box<Play>), Online(Box<OnlineUi>) }
+
+fn clock_text(s: f64) -> String { let t = s.ceil() as i32; format!("{}:{:02}", t / 60, t % 60) }
+
+#[macroquad::main(conf)]
+async fn main() {
+    let mut st = Settings::load();
+    let mut music = Music::new();
+    let mut sfx = Sfx::new(music.handle.clone(), st.sfx);
+    let mut setup = Setup { modes: [1, 1, 0, 0, 0, 0, 0, 0], order: vec![0, 1], size: 8, timed: 0, nuclear: false };
+    let mut screen = Screen::Intro(Box::new(Intro::new(get_time(), screen_width(), screen_height())));
+    let mut wanted: &'static str;
+    let mut show_settings = false;
+    let mut net: Option<Net> = None;
+
+    loop {
+        clear_background(col(BG, 1.));
+        let (w, h) = (screen_width(), screen_height());
+        let (now, dt) = (get_time(), get_frame_time() as f64);
+        let mut next: Option<Screen> = None;
+        let mut typed: Vec<char> = vec![];
+        while let Some(c) = get_char_pressed() { if !c.is_control() { typed.push(c); } }
+        wanted = match &screen { Screen::Game(p) if p.online.is_some() => "multiplayer", Screen::Game(_) => "singleplayer", _ => "menu" };
+
+        // network events
+        if let Some(n) = &net {
+            while let Some(e) = n.poll() {
+                match (e, &mut screen) {
+                    (Evt::Joined { code, slot, host }, Screen::Online(u)) => { u.stage = Stage::Waiting; u.room_code = code; u.slot = slot; u.host = host; u.status.clear(); u.busy = false; }
+                    (Evt::Err(msg), Screen::Online(u)) => { u.status = msg; u.busy = false; }
+                    (Evt::Err(msg), Screen::Game(p)) => { if p.notice.is_empty() || p.notice.starts_with("connection") { p.notice = msg; } }
+                    (Evt::Room(v), Screen::Online(u)) => { u.room = v; }
+                    (Evt::RoomGone, Screen::Online(u)) => { u.stage = Stage::Menu; u.status = "The host closed the room.".into(); }
+                    (Evt::GameStart(room), Screen::Online(u)) => {
+                        let p = Play::new_online(&room, u.slot, &n.uid, u.host, now);
+                        next = Some(Screen::Game(Box::new(p)));
+                    }
+                    (Evt::State(v), Screen::Game(p)) => {
+                        if v["rematch"] == true { p.apply_rematch(&v, now); } else { p.inbox.push_back(v); }
+                    }
+                    (Evt::Chat(msgs), Screen::Game(p)) => {
+                        for mg in msgs {
+                            let sys = mg["system"] == true;
+                            let c = mg["color"].as_str().and_then(|s| u32::from_str_radix(s.trim_start_matches('#'), 16).ok()).unwrap_or(0xffffff);
+                            p.chat.push((mg["name"].as_str().unwrap_or("").to_string(), c, mg["text"].as_str().unwrap_or("").to_string(), sys));
+                            if !p.chat_open { p.chat_unread += 1; }
+                        }
+                        let extra = p.chat.len().saturating_sub(120); p.chat.drain(..extra);
+                    }
+                    (Evt::Rematch(v), Screen::Game(p)) => p.on_rematch(v, now),
+                    (Evt::Disc(d), Screen::Game(p)) => {
+                        let pi = d["playerIndex"].as_u64().unwrap_or(99) as usize;
+                        if p.online.as_ref().map_or(false, |o| o.me != pi) && pi < p.players.len() {
+                            p.notice = format!("{} left the game.", d["name"].as_str().unwrap_or("A player"));
+                            p.say(p.notice.clone());
+                            p.left_during = true; p.cmds.push(Cmd::ClearRematch); p.rematch = Value::Null; p.my_vote = None;
+                            p.discs.push_back(pi);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if show_settings {
+            let x = w / 2. - 230.;
+            text_c("Settings", w / 2., 120., 48., WHITE);
+            st.music = slider("Music volume", x, 200., 260., st.music);
+            st.sfx = slider("SFX volume", x, 250., 260., st.sfx);
+            sfx.vol = st.sfx;
+            let onoff = |b: bool| if b { "ON" } else { "OFF" };
+            if button(&format!("Low graphics: {}", onoff(st.low_gfx)), x, 290., 460., 44., GRAY) { st.low_gfx = !st.low_gfx; }
+            if button(&format!("Screen shake: {}", onoff(st.shake)), x, 345., 460., 44., GRAY) { st.shake = !st.shake; }
+            if button(&format!("Orb style: {}", ["Glow", "Flat", "Number"][st.skin as usize]), x, 400., 460., 44., GRAY) { st.skin = (st.skin + 1) % 3; }
+            if button(&format!("Colorblind icons: {}", onoff(st.colorblind)), x, 455., 460., 44., GRAY) { st.colorblind = !st.colorblind; }
+            if button("Done", w / 2. - 80., 530., 160., 48., col(0x1fd97a, 1.)) { show_settings = false; st.save(); }
+            music.play(wanted, now);
+            music.tick(now, st.music);
+            next_frame().await;
+            continue;
+        }
+        if !matches!(screen, Screen::Intro(_)) && button("Settings", w - 130., 14., 116., 36., GRAY) { show_settings = true; }
+
+        match &mut screen {
+            Screen::Intro(intro) => { if intro.frame(now, dt, w, h) { next = Some(Screen::Menu); } }
+            Screen::Menu => {
+                text_c("CHAIN REACTION", w / 2., 110., 64., WHITE);
+                text_c("Tap a colour: Human, AI, Hard AI, off", w / 2., 160., 24., GRAY);
+                let gap = (w - 80.) / 8.;
+                for i in 0..8 {
+                    let (cx, cy) = (40. + gap * (i as f32 + 0.5), 250.);
+                    let m = setup.modes[i];
+                    let hot = (mouse_position().0 - cx).hypot(mouse_position().1 - cy) < 32.;
+                    if m > 0 { orb(cx, cy, 24., COLORS[i], 1., &st) } else { draw_circle_lines(cx, cy, 24., 2., col(COLORS[i], 0.4)) }
+                    text_c(["off", "Human", "AI", "Hard AI"][m as usize], cx, cy + 58., 22., if m > 0 { WHITE } else { GRAY });
+                    if hot && is_mouse_button_pressed(MouseButton::Left) {
+                        let prev = m;
+                        setup.modes[i] = (m + 1) % 4;
+                        if prev == 0 { setup.order.push(i) }
+                        else if setup.modes[i] == 0 { setup.order.retain(|&x| x != i) }
+                    }
+                }
+                text_c("Grid", w / 2., 400., 28., WHITE);
+                for (k, s) in (6..=10).enumerate() {
+                    let bx = w / 2. - 215. + k as f32 * 88.;
+                    if button(&format!("{s}x{s}"), bx, 420., 80., 44., if setup.size == s { WHITE } else { GRAY }) { setup.size = s; }
+                }
+                let t_label = match setup.timed { 0 => "Timed mode: OFF".to_string(), s => format!("Timed mode: {} min each", s / 60) };
+                if button(&t_label, w / 2. - 160., 490., 320., 44., if setup.timed > 0 { WHITE } else { GRAY }) {
+                    setup.timed = match setup.timed { 0 => 60, 60 => 180, 180 => 300, _ => 0 };
+                }
+                if button(if setup.nuclear { "Nuclear Reaction: ON" } else { "Nuclear Reaction: OFF" }, w / 2. - 160., 542., 320., 44., if setup.nuclear { col(0xff6633, 1.) } else { GRAY }) { setup.nuclear = !setup.nuclear; }
+                let ok = setup.order.len() >= 2;
+                if button(if ok { "START" } else { "Pick 2+ players" }, w / 2. - 110., 606., 220., 56., if ok { col(0x1fd97a, 1.) } else { GRAY }) && ok {
+                    next = Some(Screen::Game(Box::new(Play::new(&setup))));
+                }
+                if button("Play Online", w / 2. - 110., 676., 220., 56., col(0x2a7fff, 1.)) {
+                    if net.is_none() { net = Some(Net::new()); }
+                    next = Some(Screen::Online(Box::new(OnlineUi::new(&st.name))));
+                }
+            }
+            Screen::Online(u) => {
+                let n = net.as_ref().unwrap();
+                text_c("ONLINE", w / 2., 100., 56., WHITE);
+                let cx = w / 2.;
+                let lines_y = 140.;
+                if !u.status.is_empty() { text_c(&u.status, cx, lines_y, 24., col(0xffcc00, 1.)); }
+                match u.stage {
+                    Stage::Name => {
+                        field("name", "Your name", cx - 160., 230., 320., &mut u.name, &mut u.focus, &typed, 16, false);
+                        if u.focus.is_empty() { u.focus = "name"; }
+                        if button("Continue", cx - 80., 300., 160., 48., col(0x1fd97a, 1.)) && !u.name.trim().is_empty() {
+                            st.name = u.name.trim().to_string(); st.save(); u.stage = Stage::Menu; u.status.clear();
+                        }
+                        if button("Back", cx - 80., 360., 160., 44., GRAY) { next = Some(Screen::Menu); }
+                    }
+                    Stage::Menu => {
+                        text_c(&format!("Playing as {}", st.name), cx, 200., 26., GRAY);
+                        if button("Create room", cx - 130., 240., 260., 52., WHITE) { u.stage = Stage::Create; u.status.clear(); }
+                        if button("Join with code", cx - 130., 306., 260., 52., WHITE) { u.stage = Stage::Join; u.status.clear(); u.focus = "code"; }
+                        if button(if u.busy { "Searching…" } else { "Join random room" }, cx - 130., 372., 260., 52., WHITE) && !u.busy {
+                            u.busy = true; u.status = "Searching for open rooms…".into();
+                            n.send(Cmd::Random { name: st.name.clone() });
+                        }
+                        if button("Change name", cx - 130., 438., 260., 44., GRAY) { u.stage = Stage::Name; u.focus = "name"; }
+                        if button("Back", cx - 130., 496., 260., 44., GRAY) { next = Some(Screen::Menu); }
+                    }
+                    Stage::Create => {
+                        text_c("Grid", cx, 220., 26., WHITE);
+                        for (k, s) in (6..=10).enumerate() {
+                            if button(&format!("{s}x{s}"), cx - 215. + k as f32 * 88., 235., 80., 40., if u.size == s { WHITE } else { GRAY }) { u.size = s; }
+                        }
+                        text_c("Players", cx, 320., 26., WHITE);
+                        for k in 0..7 {
+                            if button(&format!("{}", k + 2), cx - 224. + k as f32 * 64., 335., 56., 40., if u.players == k + 2 { WHITE } else { GRAY }) { u.players = k + 2; }
+                        }
+                        let t_label = match u.timed { 0 => "Timed mode: OFF".to_string(), s => format!("Timed mode: {} min each", s / 60) };
+                        if button(&t_label, cx - 160., 392., 320., 40., if u.timed > 0 { WHITE } else { GRAY }) {
+                            u.timed = match u.timed { 0 => 60, 60 => 180, 180 => 300, _ => 0 };
+                        }
+                        if button(if u.nuclear { "Nuclear Reaction: ON" } else { "Nuclear Reaction: OFF" }, cx - 160., 440., 320., 40., if u.nuclear { col(0xff6633, 1.) } else { GRAY }) { u.nuclear = !u.nuclear; }
+                        field("pw", "Password (optional)", cx - 160., 520., 320., &mut u.pw, &mut u.focus, &typed, 20, false);
+                        if button(if u.busy { "Creating…" } else { "Create" }, cx - 110., 584., 220., 52., col(0x1fd97a, 1.)) && !u.busy {
+                            u.busy = true;
+                            n.send(Cmd::Create { rows: u.size, cols: u.size, players: u.players, timed: u.timed, nuclear: u.nuclear, name: st.name.clone(), password: u.pw.clone() });
+                        }
+                        if button("Back", cx - 110., 646., 220., 44., GRAY) { u.stage = Stage::Menu; u.status.clear(); }
+                    }
+                    Stage::Join => {
+                        field("code", "Room code", cx - 160., 230., 320., &mut u.code, &mut u.focus, &typed, 6, true);
+                        field("pw", "Password (if the room has one)", cx - 160., 310., 320., &mut u.pw, &mut u.focus, &typed, 20, false);
+                        if button(if u.busy { "Joining…" } else { "Join" }, cx - 110., 380., 220., 52., col(0x1fd97a, 1.)) && !u.busy {
+                            u.busy = true;
+                            n.send(Cmd::Join { code: u.code.clone(), password: u.pw.clone(), name: st.name.clone() });
+                        }
+                        if button("Back", cx - 110., 446., 220., 44., GRAY) { u.stage = Stage::Menu; u.status.clear(); }
+                    }
+                    Stage::Waiting => {
+                        text_c("Room code", cx, 190., 24., GRAY);
+                        text_c(&u.room_code, cx, 245., 72., WHITE);
+                        let total = u.room["config"]["numPlayers"].as_u64().unwrap_or(2) as usize;
+                        let slots = net::items(&u.room["slots"]);
+                        let mut prefix = 0;
+                        while prefix < slots.len() && !slots[prefix].is_null() { prefix += 1; }
+                        let filled = slots.iter().filter(|s| !s.is_null()).count();
+                        for i in 0..total {
+                            let y = 300. + i as f32 * 40.;
+                            match slots.get(i).filter(|s| !s.is_null()) {
+                                Some(s) => {
+                                    let c = s["color"].as_str().map(hex_color).unwrap_or(WHITE);
+                                    draw_circle(cx - 150., y, 12., c);
+                                    let mine = i == u.slot;
+                                    draw_text(&format!("{}{}", s["name"].as_str().unwrap_or("?"), if mine { "  (you)" } else { "" }), cx - 125., y + 8., 26., c);
+                                    if mine && button("colour", cx + 90., y - 18., 80., 36., c) { n.send(Cmd::CycleColor); }
+                                }
+                                None => { draw_circle_lines(cx - 150., y, 12., 2., GRAY); draw_text("waiting…", cx - 125., y + 8., 26., GRAY); }
+                            }
+                        }
+                        let by = 320. + total as f32 * 40.;
+                        text_c(&format!("{filled} / {total} players joined"), cx, by, 24., GRAY);
+                        if u.room["config"]["nuclearMode"] == true {
+                            text_c("Nuclear Reaction mode", cx, by + 44., 20., col(0xff6633, 1.));
+                        }
+                        if u.room["config"]["timedMode"] == true {
+                            text_c(&format!("Timed mode: {} min per player", u.room["config"]["timedSeconds"].as_u64().unwrap_or(60) / 60), cx, by + 24., 20., col(0xffcc00, 1.));
+                        }
+                        if u.host {
+                            let ok = filled >= 2 && prefix == filled;
+                            if button(if ok { "START" } else if filled >= 2 { "Empty seat in the middle" } else { "Waiting for players" }, cx - 130., by + 56., 260., 52., if ok { col(0x1fd97a, 1.) } else { GRAY }) && ok {
+                                let timers = if u.room["config"]["timedMode"] == true { vec![u.room["config"]["timedSeconds"].as_f64().unwrap_or(60.); filled] } else { vec![] };
+                                let mut g = Game::new(u.room["config"]["rows"].as_u64().unwrap_or(8) as usize, u.room["config"]["cols"].as_u64().unwrap_or(8) as usize, filled);
+                                if u.room["config"]["nuclearMode"] == true {
+                                    g.enable_nr((0..filled).map(|i| PALETTE.iter().position(|p| Some(*p) == slots[i]["color"].as_str()).unwrap_or(i)).collect());
+                                }
+                                let names = (0..filled).map(|i| slots[i]["name"].as_str().unwrap_or(NAMES[i]).to_string()).collect();
+                                let colors = (0..filled).map(|i| slots[i]["color"].as_str().unwrap_or(PALETTE[i]).to_string()).collect();
+                                n.send(Cmd::Start { count: filled, names, colors, state: serialize(&g, 1, &n.uid, None, &timers, None) });
+                            }
+                        } else {
+                            text_c("Waiting for the host to start…", cx, by + 76., 24., GRAY);
+                        }
+                        if button("Leave", cx - 80., by + 126., 160., 44., GRAY) {
+                            n.send(Cmd::Leave { in_game: false, name: st.name.clone() });
+                            u.stage = Stage::Menu; u.status.clear();
+                        }
+                    }
+                }
+            }
+            Screen::Game(p) => {
+                if !st.low_gfx {
+                    let (acol, astr, at0) = p.ambient;
+                    let age = (now - at0) as f32;
+                    let k = if age < 0.4 { 1. } else { (1. - (age - 0.4) / 0.6).max(0.) };
+                    if k > 0. && astr > 0. {
+                        for s in 0..14 { let f = 1. - s as f32 / 14.; draw_circle(w / 2., h / 2., w.max(h) * 0.62 * f, col(acol, astr * k / 14.)); }
+                    }
+                }
+                let nuke = p.g.nr.is_some();
+                let top = if nuke { 190. } else { 150. };
+                let side = (w - 40.).min(h - top - 110.).max(200.);
+                let board = Rect::new((w - side) / 2., top, side, side);
+                p.update(now, dt, board, &mut sfx);
+                if let Some(n) = &net { for c in p.cmds.drain(..) { n.send(c); } }
+
+                let n = p.players.len() as f32;
+                let sp = 120f32.min((w - 160.) / n); // fit 8 players on narrow windows
+                for i in 0..p.players.len() {
+                    let x = w / 2. - n * sp / 2. + sp / 2. + i as f32 * sp;
+                    let dead = p.g.eliminated[i];
+                    let a = if dead { 0.25 } else { 1. };
+                    if i == p.g.current && !p.g.over { draw_circle_lines(x, 54., 28., 2., col(p.color(i), 1.)); }
+                    orb(x, 54., 14., p.color(i), a, &st);
+                    if st.colorblind { draw_icon(p.players[i], x, 54., 7., 0.9 * a); }
+                    let max_orbs = (0..p.players.len()).filter(|&j| !p.g.eliminated[j]).map(|j| p.g.orbs[j]).max().unwrap_or(0);
+                    if !dead && p.g.orbs[i] > 0 && p.g.orbs[i] == max_orbs { // crown on the leader
+                        let (cx0, cy0) = (x + 20., 30.);
+                        draw_rectangle(cx0 - 9., cy0 + 4., 18., 4., col(0xffcc00, 1.));
+                        for k in 0..3 { let tx = cx0 - 9. + k as f32 * 9.; draw_triangle(vec2(tx - 4.5, cy0 + 4.), vec2(tx, cy0 - 6.), vec2(tx + 4.5, cy0 + 4.), col(0xffcc00, 1.)); }
+                    }
+                    if let Some((gp, gv)) = p.gain { if gp == i && gv > 0 { draw_text(&format!("+{gv}"), x + 22., 52., 20., col(0x7fff7f, 1.)); } }
+                    if let Some((gp, gv, gt)) = p.gain_commit {
+                        let age = ((now - gt) / 0.55) as f32;
+                        if gp == i && age < 1. { draw_text(&format!("+{gv}"), x + 22., 52. - age * 18., 20., col(0x7fff7f, 1. - age)); }
+                    }
+                    text_c(&format!("{}", p.g.orbs[i].max(0)), x, 99., 22., col(0xffffff, a));
+                    if let Some(&s) = p.clocks.get(i) {
+                        let c = if s < 10. { col(0xff3355, a) } else if s < 30. { col(0xffcc00, a) } else { col(p.color(i), a) };
+                        text_c(&clock_text(s), x, if nuke { 166. } else { 124. }, 22., c);
+                    }
+                    if let Some(nr) = &p.g.nr {
+                        let bw = (sp * 0.8).min(100.);
+                        draw_rectangle(x - bw / 2., 108., bw, 8., col(0x222238, a));
+                        let frac = nr.meter[i] as f32 / METER_MAX as f32;
+                        draw_rectangle(x - bw / 2., 108., bw * frac, 8., col(p.color(i), a));
+                        let full = nr.meter[i] >= METER_MAX && !dead;
+                        if full { draw_rectangle_lines(x - bw / 2. - 2., 106., bw + 4., 12., 2., Color::new(1., 1., 1., 0.5 + 0.5 * ((now as f32 * 5.).sin() * 0.5 + 0.5))); }
+                        text_c(CHARS[nr.chars[i] % 8].0, x, 134., 15., col(p.color(i), a));
+                        if let Some(ab) = p.g.current_ability(i) { text_c(ab.name(), x, 150., 14., col(if full { 0xffffff } else { 0x8888aa }, a)); }
+                        let mut tags = vec![];
+                        if nr.ice_wall[i] { tags.push("ICE".to_string()); }
+                        if nr.static_field[i] { tags.push("STATIC".to_string()); }
+                        if nr.surge[i] > 0 { tags.push(format!("SURGE {}", nr.surge[i])); }
+                        if nr.blackout[i] { tags.push("OUT".to_string()); }
+                        for (k, t) in tags.iter().enumerate() { text_c(t, x, 168. + k as f32 * 12. + if p.clocks.is_empty() { 0. } else { 14. }, 12., col(0xffcc00, a)); }
+                        // card interaction
+                        let (mx, my) = mouse_position();
+                        let over_card = (mx - x).abs() < sp / 2. && my > 22. && my < 156.;
+                        if over_card {
+                            let (cw, chh) = (320f32.min(w - 20.), 74.);
+                            let tx = (x - cw / 2.).clamp(10., w - cw - 10.);
+                            let ty = top + 6.;
+                            let ab = p.g.current_ability(i);
+                            draw_rectangle(tx, ty, cw, chh, Color::new(0.04, 0.04, 0.09, 0.96));
+                            draw_rectangle_lines(tx, ty, cw, chh, 2., col(p.color(i), 1.));
+                            if let Some(ab) = ab {
+                                draw_text(&format!("{} - {}", CHARS[nr.chars[i] % 8].0, ab.name()), tx + 10., ty + 20., 20., col(p.color(i), 1.));
+                                for (k, line) in wrap(ab.blurb(), 15, cw - 20.).iter().take(2).enumerate() { draw_text(line, tx + 10., ty + 40. + k as f32 * 16., 15., WHITE); }
+                                draw_text(&format!("Meter {}%", nr.meter[i]), tx + 10., ty + chh - 6., 14., GRAY);
+                            }
+                            if is_mouse_button_pressed(MouseButton::Left) { p.card_click(i, now, &mut sfx); }
+                        }
+                        if let Some(t) = &p.targeting {
+                            if t.ability.targeting() == Targeting::Player && i != p.g.current && !dead { draw_circle_lines(x, 54., 32., 3., WHITE); }
+                        }
+                    }
+                }
+                if p.targeting.is_some() {
+                    if is_mouse_button_pressed(MouseButton::Right) || is_key_pressed(KeyCode::Escape) { p.targeting = None; }
+                }
+                if p.g.combo >= 2 && !p.g.over { text_c(&format!("{}x COMBO", p.g.combo), 90., 60., 26., col(p.color(p.g.current), 1.)); }
+                p.draw(now, board, &st);
+                if let Some(o) = &p.online {
+                    if !p.g.over {
+                        let secs = (p.deadline - now).max(0.).ceil() as i32;
+                        let cur = p.g.current;
+                        let c = col(p.color(cur), 1.);
+                        if cur == o.me { text_c(&format!("Your turn  -  {secs}s"), w / 2., board.y - 6., 24., c) }
+                        else { text_c(&format!("Waiting for {}...  ({secs}s)", o.names[cur]), w / 2., board.y - 6., 24., c) }
+                    }
+                    for i in 0..p.players.len() {
+                        let sp = 120f32.min((w - 160.) / p.players.len() as f32);
+                        let x = w / 2. - p.players.len() as f32 * sp / 2. + sp / 2. + i as f32 * sp;
+                        text_c(&o.names[i], x, 18., 16., col(p.color(i), 1.));
+                    }
+                    if !p.notice.is_empty() { text_c(&p.notice, w / 2., h - 14., 22., col(0xffcc00, 1.)); }
+                }
+
+                let by = board.y + side + 24.;
+                if let Some(t) = &p.targeting {
+                    let hint = match (t.ability.targeting(), t.phase) {
+                        (Targeting::Player, _) => "Click an opponent's card".to_string(),
+                        (Targeting::Cell2Own, 1) => format!("{}: click one of your cells", t.ability.name()),
+                        (Targeting::Cell2Own, _) => format!("{}: click an empty cell to move it to", t.ability.name()),
+                        (Targeting::Cell2Any, 1) => format!("{}: click the first cell", t.ability.name()),
+                        (Targeting::Cell2Any, _) => format!("{}: click the second cell", t.ability.name()),
+                        _ => format!("{}: click a target", t.ability.name()),
+                    };
+                    text_c(&format!("{hint}   (Esc / right-click cancels)"), w / 2., by + 66., 22., WHITE);
+                }
+                if p.online.is_some() {
+                    if now < p.toast.1 { text_c(&p.toast.0, w / 2., h - 40., 24., WHITE); }
+                    let label = if p.chat_unread > 0 { format!("Chat ({})", p.chat_unread) } else { "Chat".to_string() };
+                    if button(&label, w / 2. + 90., by, 120., 44., if p.chat_unread > 0 { col(0xffcc00, 1.) } else { GRAY }) {
+                        p.chat_open = !p.chat_open; p.chat_unread = 0; p.chat_focus = if p.chat_open { "chat" } else { "" };
+                    }
+                    if p.chat_open {
+                        let pr = Rect::new(w - 330., 60., 320., h - 130.);
+                        p.block = Some(pr);
+                        draw_rectangle(pr.x, pr.y, pr.w, pr.h, Color::new(0.05, 0.05, 0.1, 0.94));
+                        draw_rectangle_lines(pr.x, pr.y, pr.w, pr.h, 2., GRAY);
+                        let mut y = pr.y + pr.h - 66.;
+                        'msgs: for (name, c, text, sys) in p.chat.iter().rev() {
+                            let full = if *sys { text.clone() } else { format!("{name}: {text}") };
+                            let lines = wrap(&full, 18, pr.w - 20.);
+                            for line in lines.iter().rev() {
+                                if y < pr.y + 24. { break 'msgs; }
+                                draw_text(line, pr.x + 10., y, 18., if *sys { GRAY } else { col(*c, 1.) });
+                                y -= 22.;
+                            }
+                            y -= 4.;
+                        }
+                        let mut buf = std::mem::take(&mut p.chat_input);
+                        let mut fcs = p.chat_focus;
+                        field("chat", "", pr.x + 10., pr.y + pr.h - 50., pr.w - 20., &mut buf, &mut fcs, &typed, 120, false);
+                        p.chat_focus = fcs;
+                        if is_key_pressed(KeyCode::Enter) && !buf.trim().is_empty() && p.chat_focus == "chat" {
+                            if let Some(o) = &p.online {
+                                p.cmds.push(Cmd::Chat(serde_json::json!({ "playerIndex": o.me, "name": o.names[o.me], "color": PALETTE[p.players[o.me]], "text": buf.trim(), "ts": (get_time() * 1000.) as i64 })));
+                            }
+                            buf.clear();
+                        }
+                        p.chat_input = buf;
+                    } else { p.block = None; }
+                }
+                if p.online.is_none() {
+                    if button("Undo", w / 2. - 150., by, 140., 44., GRAY) { p.undo(); }
+                    if button("Menu", w / 2. + 10., by, 140., 44., GRAY) { next = Some(Screen::Menu); }
+                } else if !(p.g.over && matches!(p.phase, Phase::Idle)) && button("Leave game", w / 2. - 150., by, 160., 44., GRAY) {
+                    if let Some(n) = &net { n.send(Cmd::Leave { in_game: true, name: st.name.clone() }); }
+                    next = Some(Screen::Menu);
+                }
+
+                if p.g.over && matches!(p.phase, Phase::Idle) {
+                    draw_rectangle(0., 0., w, h, Color::new(0., 0., 0., 0.7));
+                    let wi = p.g.winner().unwrap_or(0);
+                    let c = col(p.color(wi), 1.);
+                    text_c(&format!("{} wins!", p.online.as_ref().map_or(NAMES[p.players[wi]].to_string(), |o| o.names[wi].clone())), w / 2., h / 2. - 40., 64., c);
+                    text_c(&format!("Turns: {}   Biggest chain: {}", p.g.turn + 1, p.g.max_combo), w / 2., h / 2. + 10., 28., WHITE);
+                    if p.online.is_none() {
+                        if button("Play again", w / 2. - 150., h / 2. + 50., 140., 48., c) { next = Some(Screen::Game(Box::new(Play::new(&setup)))); }
+                        if button("Menu", w / 2. + 10., h / 2. + 50., 140., 48., GRAY) { next = Some(Screen::Menu); }
+                    } else {
+                        let can_vote = !p.left_during && p.my_vote.is_none();
+                        let status = if p.left_during { "Rematch unavailable: a player left" }
+                            else if p.my_vote == Some(true) { "Waiting for everyone to accept the rematch..." } else { "" };
+                        if !status.is_empty() { text_c(status, w / 2., h / 2. + 50., 22., if p.left_during { GRAY } else { WHITE }); }
+                        let ly = h / 2. + 70.;
+                        if can_vote {
+                            if button("Rematch", w / 2. - 150., ly, 140., 48., c) { p.vote(true); }
+                            if button("Leave game", w / 2. + 10., ly, 140., 48., GRAY) { p.leave = true; }
+                        } else if button("Leave game", w / 2. - 70., ly, 140., 48., GRAY) { p.leave = true; }
+                        if p.my_vote == Some(true) {
+                            let votes = net::items(&p.rematch);
+                            for i in 0..p.players.len() {
+                                let v = votes.get(i).and_then(|x| x.as_str()).unwrap_or("...");
+                                let nm = p.online.as_ref().map(|o| o.names[i].clone()).unwrap_or_default();
+                                text_c(&format!("{nm}: {v}"), w / 2., ly + 80. + i as f32 * 24., 20., col(p.color(i), 1.));
+                            }
+                        }
+                        if p.leave {
+                            if let Some(n) = &net { n.send(Cmd::Leave { in_game: true, name: st.name.clone() }); }
+                            next = Some(Screen::Menu);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Screen::Game(p) = &mut screen {
+            // someone else proposed a rematch: ask, auto-decline after 10 s
+            if p.online.is_some() && p.g.over && !p.left_during && p.my_vote.is_none() && !p.rematch.is_null() {
+                let votes = net::items(&p.rematch);
+                if let Some(pi) = votes.iter().position(|x| x == "yes") {
+                    draw_rectangle(0., 0., w, h, Color::new(0., 0., 0., 0.8));
+                    let who = p.online.as_ref().map(|o| o.names[pi].clone()).unwrap_or_default();
+                    text_c(&format!("{who} wants a rematch!"), w / 2., h / 2. - 30., 44., WHITE);
+                    text_c(&format!("Auto-declining in {}s", (p.vote_deadline - now).max(0.).ceil() as i32), w / 2., h / 2. + 4., 22., GRAY);
+                    if button("Accept", w / 2. - 150., h / 2. + 30., 140., 48., col(0x1fd97a, 1.)) { p.vote(true); }
+                    if button("Decline", w / 2. + 10., h / 2. + 30., 140., 48., GRAY) { p.vote(false); }
+                    if now > p.vote_deadline { p.vote(false); }
+                }
+            }
+            if let Some(n) = &net { for c in p.cmds.drain(..) { n.send(c); } }
+        }
+        if let Some(s) = next { screen = s; }
+        music.play(wanted, now);
+        music.tick(now, st.music);
+        next_frame().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crit_shake_follows_the_web_keyframes() {
+        assert_eq!(crit_shake(0.0), (0., 0.));
+        let (x, y) = crit_shake(0.45 * 0.2); // 20 % keyframe
+        assert!((x + 2.5).abs() < 0.05 && (y + 1.5).abs() < 0.05, "{x},{y}");
+        let (x, y) = crit_shake(0.45 * 0.6);
+        assert!((x + 1.5).abs() < 0.05 && (y - 2.0).abs() < 0.05);
+        assert!(crit_shake(0.449).0.abs() < 0.2, "loops back to rest");
+        for i in 0..200 { let (x, y) = crit_shake(i as f32 * 0.013); assert!(x.abs() <= 2.6 && y.abs() <= 2.6); }
+        // it really moves: consecutive 60 fps frames differ by well over a pixel on average
+        let moved: f32 = (0..60).map(|i| { let (a, b) = (crit_shake(i as f32 / 60.), crit_shake((i + 1) as f32 / 60.)); (a.0 - b.0).abs() + (a.1 - b.1).abs() }).sum::<f32>() / 60.;
+        assert!(moved > 0.8, "average frame-to-frame movement {moved}");
+        assert!(pulse(0., 0.55, 0.) < 0.001 && (pulse(0.275, 0.55, 0.) - 1.).abs() < 0.001);
+    }
+
+    fn room(timed: bool) -> Value {
+        let g = Game::new(6, 6, 2);
+        serde_json::json!({
+            "config": { "rows": 6, "cols": 6, "numPlayers": 2, "timedMode": timed, "timedSeconds": 60,
+                        "playerNames": ["A", "B"], "playerColors": [PALETTE[0], PALETTE[1]] },
+            "state": serialize(&g, 1, "host", None, &if timed { vec![60., 60.] } else { vec![] }, None),
+        })
+    }
+    fn room_nr() -> Value {
+        let mut g = Game::new(6, 6, 2);
+        g.enable_nr(vec![0, 1]);
+        serde_json::json!({
+            "config": { "rows": 6, "cols": 6, "numPlayers": 2, "timedMode": false, "timedSeconds": 60, "nuclearMode": true,
+                        "playerNames": ["A", "B"], "playerColors": [PALETTE[0], PALETTE[1]] },
+            "state": serialize(&g, 1, "host", None, &[], None),
+        })
+    }
+    fn settle(p: &mut Play, now: &mut f64, sfx: &mut Sfx) {
+        for _ in 0..3000 {
+            if matches!(p.phase, Phase::Idle) && p.inbox.is_empty() && p.remote_final.is_none() && p.discs.is_empty() { break; }
+            *now += 0.02;
+            p.update(*now, 0.02, Rect::new(0., 0., 100., 100.), sfx);
+        }
+    }
+    fn pushes(p: &mut Play) -> Vec<Value> {
+        p.cmds.drain(..).filter_map(|c| if let Cmd::Push(v) = c { Some(v) } else { None }).collect()
+    }
+
+    #[test]
+    fn two_clients_stay_in_sync_through_a_chain_reaction() {
+        let (mut sfx, mut now) = (Sfx::new(None, 0.), 0.);
+        let r = room(false);
+        let mut host = Play::new_online(&r, 0, "host", true, 0.);
+        let mut guest = Play::new_online(&r, 1, "guest", false, 0.);
+        // A (0,0); B (0,1); A (0,0) again -> corner explodes, converts B's orb and ends the game
+        for (who, (r_, c_)) in [(0, (0, 0)), (1, (0, 1)), (0, (0, 0))] {
+            let (mover, other) = if who == 0 { (&mut host, &mut guest) } else { (&mut guest, &mut host) };
+            mover.play_move(r_, c_, now, &mut sfx);
+            settle(mover, &mut now, &mut sfx);
+            let ps = pushes(mover);
+            assert_eq!(ps.len(), 1, "one push per move");
+            other.inbox.push_back(ps[0].clone());
+            settle(other, &mut now, &mut sfx);
+            assert_eq!(mover.g.grid, other.g.grid);
+            assert_eq!((mover.g.current, mover.g.over), (other.g.current, other.g.over));
+        }
+        assert!(host.g.over && guest.g.over);
+        assert_eq!(host.g.winner(), Some(0));
+    }
+
+    #[test]
+    fn rematch_resets_both_sides_and_clocks() {
+        let (mut sfx, mut now) = (Sfx::new(None, 0.), 0.);
+        let r = room(true);
+        let mut host = Play::new_online(&r, 0, "host", true, 0.);
+        let mut guest = Play::new_online(&r, 1, "guest", false, 0.);
+        host.g.over = true; guest.g.over = true; // pretend the game ended
+        host.clocks = vec![12., 3.]; guest.clocks = vec![12., 3.];
+        // both vote yes: host sees the full set and restarts
+        host.vote(true); guest.vote(true);
+        let votes = serde_json::json!({ "0": "yes", "1": "yes" });
+        guest.on_rematch(votes.clone(), now);
+        host.on_rematch(votes, now);
+        let st = pushes(&mut host).pop().expect("host pushes the fresh board");
+        assert_eq!(st["rematch"], true);
+        assert!(!host.g.over);
+        assert_eq!(host.clocks, vec![60., 60.]);
+        guest.apply_rematch(&st, now);
+        assert!(!guest.g.over);
+        assert_eq!(guest.clocks, vec![60., 60.]);
+        assert!(guest.g.grid.iter().all(|c| c.count == 0));
+        settle(&mut guest, &mut now, &mut sfx);
+    }
+
+    fn nuke_play(order: Vec<usize>) -> Play {
+        let setup = Setup { modes: [1; 8], order, size: 6, timed: 0, nuclear: true };
+        Play::new(&setup)
+    }
+
+    #[test]
+    fn nuclear_ability_turn_flows_through_play() {
+        let (mut sfx, mut now) = (Sfx::new(None, 0.), 0.);
+        let mut p = nuke_play(vec![0, 1]); // Warhead vs Tsunami
+        // give both players something on the board and charge Warhead
+        p.g.grid[0] = game::Cell { owner: 0, count: 1 };
+        p.g.grid[6 * 3 + 2] = game::Cell { owner: 1, count: 2 };
+        p.g.recount_orbs_for_test();
+        p.g.has_moved = vec![true, true];
+        p.g.nr.as_mut().unwrap().meter[0] = METER_MAX;
+        assert!(p.g.can_activate(0));
+        p.card_click(0, now, &mut sfx); // CarpetBomb needs a target -> enters targeting
+        assert!(p.targeting.is_some());
+        p.target_click(3, 0, now, &mut sfx); // row 3
+        settle(&mut p, &mut now, &mut sfx);
+        assert_eq!(p.g.at(3, 2).count, 1, "enemy lost an orb");
+        assert_eq!(p.g.current, 1, "ability cost the turn");
+        assert!(p.targeting.is_none());
+        assert_eq!(p.g.nr.as_ref().unwrap().meter[0], 0);
+    }
+
+    #[test]
+    fn nuclear_airstrike_chain_ends_the_ability_turn() {
+        let (mut sfx, mut now) = (Sfx::new(None, 0.), 0.);
+        let mut p = nuke_play(vec![0, 1]);
+        p.g.grid[6 * 3 + 3] = game::Cell { owner: 1, count: 1 };
+        p.g.grid[6 * 5 + 5] = game::Cell { owner: 1, count: 1 }; // keeps player 1 alive
+        p.g.grid[0] = game::Cell { owner: 0, count: 1 };
+        p.g.recount_orbs_for_test();
+        p.g.has_moved = vec![true, true];
+        p.g.nr.as_mut().unwrap().meter[0] = METER_MAX;
+        p.g.nr.as_mut().unwrap().ability_idx[0] = 1; // Airstrike
+        p.card_click(0, now, &mut sfx);
+        p.target_click(3, 3, now, &mut sfx);
+        settle(&mut p, &mut now, &mut sfx);
+        assert_eq!(p.g.at(3, 3).count, 0, "target cell exploded");
+        assert!(p.g.max_combo >= 1);
+        assert_eq!(p.g.current, 1);
+    }
+
+    #[test]
+    fn online_nuclear_ability_reaches_the_other_client() {
+        let (mut sfx, mut now) = (Sfx::new(None, 0.), 0.);
+        let r = room_nr();
+        let mut host = Play::new_online(&r, 0, "host", true, 0.);
+        let mut guest = Play::new_online(&r, 1, "guest", false, 0.);
+        assert!(host.g.nr.is_some() && guest.g.nr.is_some(), "config.nuclearMode enables the mode");
+        // shared position: A has a cell, B has two; A's meter is full
+        host.g.grid[0] = game::Cell { owner: 0, count: 1 };
+        host.g.grid[6 * 3 + 2] = game::Cell { owner: 1, count: 2 };
+        host.g.grid[6 * 3 + 4] = game::Cell { owner: 1, count: 1 };
+        host.g.recount_orbs_for_test();
+        host.g.has_moved = vec![true, true];
+        host.g.nr.as_mut().unwrap().meter[0] = METER_MAX;
+        let sync = serialize(&host.g, 2, "host", None, &[], None);
+        guest.load_state(&sync);
+        assert_eq!(guest.g.nr.as_ref().unwrap().meter[0], METER_MAX);
+        host.seq = 2; guest.seq = 2;
+        // host activates Carpet Bomb on row 3
+        host.card_click(0, now, &mut sfx);
+        host.target_click(3, 0, now, &mut sfx);
+        settle(&mut host, &mut now, &mut sfx);
+        let ps = pushes(&mut host);
+        assert_eq!(ps.len(), 1);
+        assert!(ps[0]["move"].is_null(), "abilities are state updates, not moves");
+        assert_eq!(ps[0]["pendingAbility"]["abilId"], "carpet_bomb");
+        assert_eq!(ps[0]["pendingAbility"]["target"]["r"], 3);
+        guest.inbox.push_back(ps[0].clone());
+        settle(&mut guest, &mut now, &mut sfx);
+        assert_eq!(host.g.grid, guest.g.grid);
+        assert_eq!(guest.g.current, 1);
+        assert_eq!(guest.g.nr.as_ref().unwrap().meter[0], 0);
+        assert_eq!(guest.g.nr.as_ref().unwrap().ability_idx[0], 1);
+        assert!(!guest.flashes.is_empty(), "the guest sees the ability");
+    }
+
+    #[test]
+    fn online_nuclear_chain_replays_with_marks_and_meters_in_sync() {
+        let (mut sfx, mut now) = (Sfx::new(None, 0.), 0.);
+        let r = room_nr();
+        let mut host = Play::new_online(&r, 0, "host", true, 0.);
+        let mut guest = Play::new_online(&r, 1, "guest", false, 0.);
+        // a frozen cell and an ignite mark that the replayed chain must respect
+        host.g.grid[6 * 2 + 2] = game::Cell { owner: 1, count: 2 };
+        host.g.grid[0] = game::Cell { owner: 0, count: 1 };
+        host.g.grid[1] = game::Cell { owner: 1, count: 1 };
+        host.g.recount_orbs_for_test();
+        host.g.has_moved = vec![true, true];
+        host.g.nr.as_mut().unwrap().cells[6 * 2 + 2].frozen = 2;
+        host.g.nr.as_mut().unwrap().cells[6 * 2 + 2].cryo = true;
+        host.g.nr.as_mut().unwrap().cells[6 * 2 + 2].frozen_by = 1;
+        guest.load_state(&serialize(&host.g, 2, "host", None, &[], None));
+        host.seq = 2; guest.seq = 2;
+        host.play_move(0, 0, now, &mut sfx); // corner explodes: converts (0,1)
+        settle(&mut host, &mut now, &mut sfx);
+        let ps = pushes(&mut host);
+        assert_eq!(ps.len(), 1);
+        assert_eq!(ps[0]["move"]["r"], 0);
+        guest.inbox.push_back(ps[0].clone());
+        settle(&mut guest, &mut now, &mut sfx);
+        assert_eq!(host.g.grid, guest.g.grid);
+        assert_eq!(host.g.nr.as_ref().unwrap().cells, guest.g.nr.as_ref().unwrap().cells);
+        assert_eq!(host.g.nr.as_ref().unwrap().meter, guest.g.nr.as_ref().unwrap().meter);
+        assert!(host.g.nr.as_ref().unwrap().meter[0] > 0, "the chain charged the meter");
+        assert_eq!(host.g.current, guest.g.current);
+    }
+
+    #[test]
+    fn nuclear_rematch_resets_meters_and_marks() {
+        let now = 0.;
+        let r = room_nr();
+        let mut host = Play::new_online(&r, 0, "host", true, 0.);
+        let mut guest = Play::new_online(&r, 1, "guest", false, 0.);
+        for p in [&mut host, &mut guest] {
+            p.g.over = true;
+            let nr = p.g.nr.as_mut().unwrap();
+            nr.meter = vec![80, 40]; nr.ability_idx = vec![2, 1]; nr.cells[5].frozen = 2;
+        }
+        host.do_rematch(now);
+        let st = pushes(&mut host).pop().unwrap();
+        assert_eq!(st["nrMeter"], serde_json::json!([0, 0]));
+        guest.apply_rematch(&st, now);
+        let nr = guest.g.nr.as_ref().unwrap();
+        assert_eq!((nr.meter.clone(), nr.ability_idx.clone()), (vec![0, 0], vec![0, 0]));
+        assert_eq!(nr.cells[5].frozen, 0);
+        assert!(host.g.nr.is_some() && !host.g.over && !guest.g.over);
+    }
+
+    #[test]
+    fn declined_rematch_is_cleared_and_announced() {
+        let mut p = Play::new_online(&room(false), 0, "host", true, 0.);
+        p.g.over = true;
+        p.on_rematch(serde_json::json!({ "0": "yes", "1": "no" }), 1.);
+        assert!(p.toast.0.contains("declined"));
+        assert!(p.cmds.iter().any(|c| matches!(c, Cmd::ClearRematch)));
+    }
+
+    #[test]
+    fn timed_out_player_is_removed_by_that_player_only() {
+        let (mut sfx, mut now) = (Sfx::new(None, 0.), 0.);
+        let r = room(true);
+        let mut me = Play::new_online(&r, 0, "host", true, 0.);   // my clock runs out on my turn
+        let mut other = Play::new_online(&r, 1, "guest", false, 0.);
+        me.clocks = vec![0.01, 60.];
+        other.clocks = vec![0.01, 60.];
+        for _ in 0..200 {
+            now += 0.02;
+            if matches!(me.phase, Phase::Idle) && me.g.over { break; }
+            me.update(now, 0.02, Rect::new(0., 0., 100., 100.), &mut sfx);
+            if matches!(other.phase, Phase::Idle) { other.update(now, 0.02, Rect::new(0., 0., 100., 100.), &mut sfx); }
+            if me.g.over { break; }
+        }
+        assert!(me.g.eliminated[0] && me.g.over, "player 0 timed out");
+        assert!(!other.g.eliminated[0], "the other client waits for the state instead");
+        let st = pushes(&mut me).pop().expect("pushes the elimination");
+        other.inbox.push_back(st);
+        settle(&mut other, &mut now, &mut sfx);
+        assert!(other.g.eliminated[0] && other.g.over);
+    }
+}
