@@ -20,6 +20,7 @@ pub struct Game {
     pub turn: u32,
     pub combo: u32,
     pub max_combo: u32,
+    pub max_combo_by: usize, // who made it, for the win summary
     pub(crate) pending: Vec<usize>, // cells that may be unstable, in insertion order
     pub(crate) history: Vec<Snapshot>,
     pub nr: Option<Box<crate::nr::Nr>>, // Nuclear Reaction state (None = classic rules)
@@ -60,7 +61,7 @@ impl Game {
             orbs: vec![0; players],
             has_moved: vec![false; players],
             eliminated: vec![false; players],
-            over: false, turn: 0, combo: 0, max_combo: 0,
+            over: false, turn: 0, combo: 0, max_combo: 0, max_combo_by: 0,
             pending: vec![], history: vec![], nr: None,
         }
     }
@@ -119,7 +120,7 @@ impl Game {
             .collect();
         if unstable.is_empty() { return None; }
         self.combo += 1;
-        self.max_combo = self.max_combo.max(self.combo);
+        if self.combo > self.max_combo { self.max_combo = self.combo; self.max_combo_by = self.current; }
         let mut out = vec![];
         for &i in &unstable {
             let (r, c) = (i / self.cols, i % self.cols);

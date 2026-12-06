@@ -92,33 +92,60 @@ impl Ability {
             _ => Targeting::None,
         }
     }
+    /// Hover hint on a full-meter card (the web's hintMap).
     pub fn blurb(self) -> &'static str {
         match self {
-            CarpetBomb => "Destroys 1 orb from every enemy cell in a row.",
-            Airstrike => "Forces any cell to explode in your colour.",
-            DetonationWave => "Enemy cells one short of critical lose 1 orb; survivors turn yours.",
-            Undertow => "Drains 1 orb from enemy cells next to yours into your weakest neighbour.",
-            TidalWave => "Converts enemy cells with 1-2 orbs in a column.",
-            Riptide => "Claims enemy and empty edge cells on edges where you hold a cell.",
-            Overgrowth => "3x3 area: claim empty cells, +1 to your cells below near-critical.",
-            Creep => "Claims empty and 1-orb enemy cells next to yours.",
-            Pandemic => "Enemies lose 1 orb everywhere; your cells below near-critical gain 1.",
-            Surge => "3 rounds: a chain of 5+ gives a free turn. Keeps your turn.",
-            StaticField => "Your cells can't be captured this turn; absorbs Pandemic.",
-            Blackout => "Skip an opponent's next turn, Surge for 3 rounds, and take an extra turn.",
-            PhantomStep => "Teleport one of your cells to any empty cell.",
-            Swap => "Swap any two cells.",
-            VoidRift => "2x2 area: erase enemy orbs, +2 to your cells.",
-            Permafrost => "Freeze an enemy cell and its neighbours for 2 rounds.",
-            IceWall => "Your cells can't be converted until your next turn.",
-            AbsoluteZero => "Freeze every enemy cell one short of critical for 3 rounds, then they shatter.",
-            Ignite => "Marks a cell to explode in your colour (2 turns own, 1 turn enemy).",
-            Ember => "Marks your cells in a 2x2 as traps against the next enemy chain.",
-            Encircle => "Enemy cells ringed by your cells are drained, ignited or converted.",
-            Corrode => "Reduces every enemy cell in a 2x2 to 1 orb.",
-            Infect => "When this enemy cell explodes, the spread turns yours.",
-            Decay => "Converts an enemy cell, then spreads through every connected enemy cell.",
+            CarpetBomb => "Click a row to destroy 1 orb from every enemy cell in it",
+            Airstrike => "Click any cell to force it to explode in your colour",
+            DetonationWave => "Near-critical enemy cells each lose 1 orb and convert to your colour",
+            Undertow => "Drains 1 orb from each adjacent enemy and transfers it to your side",
+            TidalWave => "Click a column to convert all 1–2 orb enemy cells in it",
+            Riptide => "Any edge containing one of your cells is fully claimed",
+            Overgrowth => "Click one of your cells to claim empty and boost cells in the 3×3 area",
+            Creep => "Claims all empty and 1-orb enemy cells adjacent to your cells",
+            Pandemic => "All enemies lose 1 orb; all your cells below critical gain 1",
+            Surge => "Activates for 3 rounds — chains of 5+ grant a free extra turn",
+            StaticField => "Your cells cannot be captured by enemy chains this turn",
+            Blackout => "Click an opponent to skip their next turn and play again",
+            PhantomStep => "Teleports one of your cells to any empty cell on the board",
+            Swap => "Swaps the contents of any two cells on the board",
+            VoidRift => "Erases all enemy orbs and adds +2 to your cells in the 2×2 area",
+            Permafrost => "Freezes a target cell and its neighbours for 2 rounds",
+            IceWall => "Your cells cannot be captured or frozen this turn",
+            AbsoluteZero => "Freezes every near-critical enemy cell for 3 rounds",
+            Ignite => "Marks a cell to explode in your colour: 2 rounds if yours, 1 if enemy's",
+            Ember => "Marks your cells in the 2×2 area as traps — each repels the next enemy chain",
+            Encircle => "Counts Napalm neighbours in all 8 directions and applies effects per count",
+            Corrode => "Reduces every enemy cell in the 2×2 area to 1 orb",
+            Infect => "Click an enemy cell — when it explodes, the spread converts to your colour",
+            Decay => "Click an enemy cell to start a spreading conversion to your colour",
         }
+    }
+    /// Targeting-bar text while picking a target (the web's `hints`); `phase` is 1 or 2 for two-step abilities.
+    pub fn target_hint(self, phase: u8) -> String {
+        let t = match self {
+            Airstrike => "click any cell to force it to explode in your colour",
+            CarpetBomb => "click a row to destroy 1 orb from every enemy cell in it",
+            TidalWave => "click a column to convert all 1–2 orb enemy cells in it",
+            Overgrowth => "click one of your cells to claim empty and boost your cells in the 3×3 area around it",
+            Surge => "activates for 3 rounds. Chains of 5+ grant a free extra turn",
+            StaticField => "activates this turn. Your cells cannot be captured by enemy chains",
+            Blackout => "click an opponent to skip their next turn and play again",
+            PhantomStep if phase == 1 => "click one of your cells to move",
+            PhantomStep => "click an empty cell as the destination",
+            Swap if phase == 1 => "click the first cell",
+            Swap => "click the second cell",
+            VoidRift => "click to erase all enemy orbs and add +2 to your cells in the 2×2 area",
+            Permafrost => "click an enemy cell to freeze it and its neighbours for 2 rounds",
+            IceWall => "activates this turn. Your cells cannot be captured or frozen",
+            Ignite => "click a cell to mark it. Explodes in your colour in 2 rounds if yours, 1 if enemy's",
+            Ember => "click to mark your cells in the 2×2 area as traps. Each repels the next enemy chain",
+            Corrode => "click to reduce every enemy cell in the 2×2 area to 1 orb",
+            Infect => "click an enemy cell. When it explodes, the spread converts to your colour",
+            Decay => "click an enemy cell to start the spread",
+            _ => "select a target",
+        };
+        format!("{} — {t}", self.name())
     }
 }
 
@@ -169,7 +196,7 @@ impl Game {
             .filter(|&i| self.grid[i].count >= self.crit(i / self.cols, i % self.cols)).collect();
         if unstable.is_empty() { return None; }
         self.combo += 1;
-        self.max_combo = self.max_combo.max(self.combo);
+        if self.combo > self.max_combo { self.max_combo = self.combo; self.max_combo_by = self.current; }
         let cur = self.current;
         // meter: scaled by combo depth, x1.5 for the underdog
         {

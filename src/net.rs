@@ -11,6 +11,9 @@ use std::time::Duration;
 const DB: &str = "https://chainreaction-8485f-default-rtdb.asia-southeast1.firebasedatabase.app";
 pub const PALETTE: [&str; 8] = ["#ff3355", "#2a7fff", "#1fd97a", "#ffcc00", "#cc44ff", "#00ddff", "#ff6633", "#aaff33"];
 
+/// Sentinel error: the room has a password and none was given yet.
+pub const NEEDS_PW: &str = "needs-password";
+
 pub enum Cmd {
     Create { rows: usize, cols: usize, players: usize, timed: u32, nuclear: bool, name: String, password: String },
     Join { code: String, password: String, name: String },
@@ -269,8 +272,9 @@ impl Worker {
                 let room = self.get(&format!("rooms/{code}"))?;
                 if room.is_null() { return Err("Room not found. Check the code and try again.".into()); }
                 if room["status"] != "lobby" { return Err("This game has already started.".into()); }
-                if room["hasPassword"] == true && room["password"].as_str() != Some(password.as_str()) {
-                    return Err("This room needs the right password.".into());
+                if room["hasPassword"] == true {
+                    if password.is_empty() { return Err(NEEDS_PW.into()); } // UI reveals the password field, like the web
+                    if room["password"].as_str() != Some(password.as_str()) { return Err("Incorrect password. Try again.".into()); }
                 }
                 let slot = Self::open_slot(&room).ok_or("This room is full!")?;
                 if !self.claim(&code, slot, &name)? { return Err("Someone took that slot, try again.".into()); }
@@ -302,9 +306,9 @@ impl Worker {
                         if let Some(s) = Self::open_slot(room) { open.push((code.clone(), s)); }
                     }
                 }
-                if open.is_empty() { return Err("No public rooms available. Create one!".into()); }
+                if open.is_empty() { return Err("No open rooms found. Try creating one!".into()); }
                 let (code, slot) = open[(now_ms() as usize) % open.len()].clone();
-                if !self.claim(&code, slot, &name)? { return Err("Room was taken, try again!".into()); }
+                if !self.claim(&code, slot, &name)? { return Err("Room was taken — try again!".into()); }
                 self.enter_lobby(code, slot, false);
             }
             Cmd::CycleColor => {

@@ -51,11 +51,16 @@ fn win() -> Vec<f32> {
     out
 }
 
-pub struct Sfx { h: Option<OutputStreamHandle>, place: Vec<f32>, explode: Vec<f32>, win: Vec<f32>, abil: HashMap<&'static str, Vec<f32>>, last_explode: Instant, pub vol: f32 }
+/// Chat ping: 880 Hz sine, 0.2 s, peak 0.15 (the web's playChatPing).
+fn ping() -> Vec<f32> {
+    (0..(SR as f32 * 0.2) as usize).map(|i| { let t = i as f32 / SR as f32; (TAU * 880. * t).sin() * exp_ramp(0.15, 0.0001, t, 0.2) }).collect()
+}
+
+pub struct Sfx { h: Option<OutputStreamHandle>, place: Vec<f32>, explode: Vec<f32>, win: Vec<f32>, ping: Vec<f32>, abil: HashMap<&'static str, Vec<f32>>, last_explode: Instant, pub vol: f32 }
 
 impl Sfx {
     pub fn new(h: Option<OutputStreamHandle>, vol: f32) -> Self {
-        Sfx { h, place: place(), explode: explode(), win: win(), abil: nr_sounds(), last_explode: Instant::now(), vol }
+        Sfx { h, place: place(), explode: explode(), win: win(), ping: ping(), abil: nr_sounds(), last_explode: Instant::now(), vol }
     }
     fn go(&self, s: &[f32]) {
         if let Some(h) = &self.h {
@@ -64,6 +69,7 @@ impl Sfx {
     }
     pub fn place(&self) { self.go(&self.place) }
     pub fn win(&self) { self.go(&self.win) }
+    pub fn ping(&self) { self.go(&self.ping) }
     pub fn ability(&self, a: Ability) { if let Some(b) = self.abil.get(a.id()) { self.go_scaled(b, 0.35) } }
     fn go_scaled(&self, s: &[f32], k: f32) {
         if let Some(h) = &self.h {

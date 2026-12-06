@@ -120,7 +120,10 @@ fn glow(x: f32, y: f32, w: f32, h: f32, r: f32, c: Color, reach: f32) {
         rrect_lines(x - g, y - g, w + 2. * g, h + 2. * g, r + g, 2., Color::new(c.r, c.g, c.b, c.a * 0.5 * (1. - k as f32 / 6.)));
     }
 }
-fn hot(x: f32, y: f32, w: f32, h: f32) -> bool { let (mx, my) = mouse_position(); mx >= x && mx <= x + w && my >= y && my <= y + h }
+thread_local! { static BLOCKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+/// While an overlay is open, widgets drawn underneath ignore hover and clicks.
+pub fn block_input(b: bool) { BLOCKED.with(|c| c.set(b)); }
+fn hot(x: f32, y: f32, w: f32, h: f32) -> bool { let (mx, my) = mouse_position(); !BLOCKED.with(|c| c.get()) && mx >= x && mx <= x + w && my >= y && my <= y + h }
 fn clicked(x: f32, y: f32, w: f32, h: f32) -> bool { hot(x, y, w, h) && is_mouse_button_pressed(MouseButton::Left) }
 
 // ---- widgets ----
@@ -175,14 +178,18 @@ pub fn toggle(x: f32, y: f32, on: bool) -> bool {
 /// Labelled slider 0..1 with a 0-100 readout.
 pub fn slider(label: &str, x: f32, y: f32, w: f32, v: f32) -> f32 {
     draw_text(label, x, y, 24., col(TEXT, 1.));
-    let (tx, ty) = (x + 200., y - 8.);
+    slider_at(x + 200., y - 8., w, v)
+}
+
+/// Bare track + knob + 0-100 readout, `ty` is the track's centre line.
+pub fn slider_at(tx: f32, ty: f32, w: f32, v: f32) -> f32 {
     rrect(tx, ty - 1.5, w, 3., 1.5, col(BORDER, 1.));
     rrect(tx, ty - 1.5, (w * v).max(3.), 3., 1.5, col(PURPLE, 0.6));
     draw_circle(tx + w * v, ty, 12., col(PURPLE, 0.12));
     draw_circle(tx + w * v, ty, 7., col(PURPLE, 1.));
     draw_text(&format!("{}", (v * 100.).round() as i32), tx + w + 16., ty + 5., 18., col(DIM, 1.));
     let (mx, my) = mouse_position();
-    if is_mouse_button_down(MouseButton::Left) && (my - ty).abs() < 16. && mx >= tx - 8. && mx <= tx + w + 8. { return ((mx - tx) / w).clamp(0., 1.); }
+    if !BLOCKED.with(|c| c.get()) && is_mouse_button_down(MouseButton::Left) && (my - ty).abs() < 16. && mx >= tx - 8. && mx <= tx + w + 8. { return ((mx - tx) / w).clamp(0., 1.); }
     v
 }
 
@@ -197,7 +204,7 @@ pub fn blobs(now: f64, w: f32, h: f32) {
     }
 }
 
-/// Small line icons for the setup rows: 0 clock, 1 grid, 2 bolt, 3 globe.
+/// Small line icons: 0 clock, 1 grid, 2 bolt, 3 globe, 5 note, 6 speaker, 7 monitor, 8 shake, 9 orb, 10 eye; anything else is the gear.
 pub fn mode_icon(kind: u8, cx: f32, cy: f32, c: Color) {
     let t = 1.5;
     match kind {
@@ -210,6 +217,20 @@ pub fn mode_icon(kind: u8, cx: f32, cy: f32, c: Color) {
         3 => {
             draw_circle_lines(cx, cy, 7.5, t, c); draw_line(cx - 7.5, cy, cx + 7.5, cy, t, c);
             for k in 0..24 { let (a, b) = (k as f32 * TAU / 24., (k + 1) as f32 * TAU / 24.); draw_line(cx + 3. * a.cos(), cy + 7.5 * a.sin(), cx + 3. * b.cos(), cy + 7.5 * b.sin(), t, c); }
+        }
+        5 => { draw_circle_lines(cx - 2.5, cy + 4., 2.5, t, c); draw_line(cx, cy + 4., cx, cy - 6., t, c); draw_line(cx, cy - 6., cx + 5., cy - 3., t, c); }
+        6 => {
+            let p = [(-6., -2.), (-3., -2.), (1., -6.), (1., 6.), (-3., 2.), (-6., 2.), (-6., -2.)];
+            for w in p.windows(2) { draw_line(cx + w[0].0, cy + w[0].1, cx + w[1].0, cy + w[1].1, t, c); }
+            draw_line(cx + 4., cy - 3., cx + 6., cy, t, c); draw_line(cx + 6., cy, cx + 4., cy + 3., t, c);
+        }
+        7 => { draw_rectangle_lines(cx - 7., cy - 6., 14., 9., t, c); draw_line(cx - 3., cy + 7., cx + 3., cy + 7., t, c); draw_line(cx, cy + 3., cx, cy + 7., t, c); }
+        8 => { let p = [(-7., 0.), (-4., -5.), (0., 5.), (4., -5.), (7., 0.)]; for w in p.windows(2) { draw_line(cx + w[0].0, cy + w[0].1, cx + w[1].0, cy + w[1].1, t, c); } }
+        9 => { draw_circle_lines(cx, cy, 6., t, c); draw_circle(cx - 2., cy - 2., 1.5, c); }
+        10 => {
+            let p = [(-8., 0.), (-4., -4.), (4., -4.), (8., 0.), (4., 4.), (-4., 4.), (-8., 0.)];
+            for w in p.windows(2) { draw_line(cx + w[0].0, cy + w[0].1, cx + w[1].0, cy + w[1].1, t, c); }
+            draw_circle_lines(cx, cy, 2., t, c);
         }
         _ => { // gear
             draw_circle_lines(cx, cy, 2.5, t, c); draw_circle_lines(cx, cy, 6., t, c);
@@ -266,4 +287,20 @@ pub fn start_row(x: f32, y: f32, w: f32, h: f32, timed: Option<&str>, ok: bool, 
     rrect_lines(x, y, w, h, 9., 1.5, col(PURPLE, if ok { 0.47 } else { 0.25 }));
     for sx in [x + tw, x + tw + mid] { if (sx > x && tw > 0. && sx == x + tw) || (sandbox && sx == x + tw + mid) { draw_line(sx, y + 1., sx, y + h - 1., 1., col(PURPLE, 0.35)); } }
     (a, b && ok, c)
+}
+
+/// Segmented control (the settings Glow/Flat/Number picker); returns the clicked segment.
+pub fn segmented(labels: &[&str], x: f32, y: f32, w: f32, h: f32, sel: usize) -> Option<usize> {
+    let sw = w / labels.len() as f32;
+    rrect(x, y, w, h, 7., col(0x0a0a16, 1.));
+    rrect_lines(x, y, w, h, 7., 1.5, col(BORDER, 1.));
+    let mut hit = None;
+    for (i, l) in labels.iter().enumerate() {
+        let sx = x + i as f32 * sw;
+        if i == sel { rrect(sx + 2., y + 2., sw - 4., h - 4., 5., col(0x9933ff, 0.2)); }
+        let tc = if i == sel { col(PURPLE, 1.) } else if hot(sx, y, sw, h) { col(TEXT, 1.) } else { col(DIM, 1.) };
+        text_c(l, sx + sw / 2., y + h / 2. + 5., 16., tc);
+        if clicked(sx, y, sw, h) { hit = Some(i); }
+    }
+    hit
 }

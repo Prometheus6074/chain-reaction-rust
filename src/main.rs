@@ -16,7 +16,7 @@ use nr::{Ability, Flow, Target, Targeting, CHARS, METER_MAX};
 use online::{deadline_from, load_into, serialize, timers_from, TURN_SECS};
 use serde_json::Value;
 use sound::Sfx;
-use ui::{arrow_btn, blobs, button, card, col, draw_spaced, draw_text, mode_icon, spaced_width, logo, measure_text, pill, slider, spaced_c, text_c, title, toggle, Face, DIM, TEXT};
+use ui::{arrow_btn, blobs, button, card, col, draw_spaced, draw_text, mode_icon, spaced_width, logo, measure_text, pill, spaced_c, text_c, title, toggle, Face, DIM, TEXT};
 use std::collections::VecDeque;
 use std::sync::mpsc::{channel, Receiver};
 
@@ -145,6 +145,7 @@ impl Intro {
 }
 
 // ---- screens ----
+impl Setup { fn fresh() -> Self { Setup { modes: [0; 8], order: vec![], rows: 8, cols: 8, custom: false, timed: 0, nuclear: false, nr_t: -10. } } }
 struct Setup { modes: [u8; 8], order: Vec<usize>, rows: usize, cols: usize, custom: bool, timed: u32, nuclear: bool, nr_t: f64 } // timed: 0 off, else seconds per player // modes: 0 off, 1 human, 2 AI, 3 hard AI
 
 #[derive(PartialEq, Clone, Copy)]
@@ -191,6 +192,8 @@ struct Play {
     gain_commit: Option<(usize, i32, f64)>,
     orbs_before: i32,
     targeting: Option<Tgt>,
+    low: bool,                       // low graphics: skip the elimination animation
+    shake: Option<(f64, bool)>,      // screen shake start time, large?
     flashes: Vec<(usize, f64, u32)>, // cell index, start time, colour: ability impact rings
     pops: Vec<(usize, f64, u32)>,    // exploding cells: brightness flash + ripple (as in the web version)
     pings: Vec<(usize, f64)>,        // cells that just received orbs: faint white flash
@@ -213,7 +216,7 @@ impl Play {
             online: None, inbox: VecDeque::new(), discs: VecDeque::new(), remote_final: None, mine: false,
             last_move: None, pending_ability: None, cmds: vec![], seq: 0, deadline: 0., notice: String::new(),
             elim_push: false, chat: vec![], chat_open: false, chat_unread: 0, chat_input: String::new(), chat_focus: "",
-            rematch: Value::Null, my_vote: None, vote_deadline: 0., left_during: false, toast: (String::new(), 0.), block: None, start_clock: 0., leave: false, after: After::Move, ambient: (0, 0., -10.), sandbox: false, gain: None, gain_commit: None, orbs_before: 0, targeting: None, flashes: vec![], pops: vec![], pings: vec![],
+            rematch: Value::Null, my_vote: None, vote_deadline: 0., left_during: false, toast: (String::new(), 0.), block: None, start_clock: 0., leave: false, after: After::Move, ambient: (0, 0., -10.), sandbox: false, gain: None, gain_commit: None, orbs_before: 0, targeting: None, flashes: vec![], low: false, shake: None, pops: vec![], pings: vec![],
             clocks: if s.timed > 0 { vec![s.timed as f64; s.order.len()] } else { vec![] },
         }
     }
@@ -242,7 +245,7 @@ impl Play {
             last_move: None, pending_ability: None, cmds: vec![], seq: room["state"]["moveSeq"].as_i64().unwrap_or(1),
             deadline: deadline_from(&room["state"], now), notice: String::new(),
             elim_push: false, chat, chat_open: false, chat_unread: 0, chat_input: String::new(), chat_focus: "",
-            rematch: Value::Null, my_vote: None, vote_deadline: 0., left_during: false, toast: (String::new(), 0.), block: None, start_clock, leave: false, after: After::Move, ambient: (0, 0., -10.), sandbox: false, gain: None, gain_commit: None, orbs_before: 0, targeting: None, flashes: vec![], pops: vec![], pings: vec![],
+            rematch: Value::Null, my_vote: None, vote_deadline: 0., left_during: false, toast: (String::new(), 0.), block: None, start_clock, leave: false, after: After::Move, ambient: (0, 0., -10.), sandbox: false, gain: None, gain_commit: None, orbs_before: 0, targeting: None, flashes: vec![], low: false, shake: None, pops: vec![], pings: vec![],
         }
     }
     fn color(&self, p: usize) -> u32 { COLORS[self.players[p]] }
@@ -323,6 +326,7 @@ impl Play {
                 let cur = self.g.current;
                 self.ambient = (COLORS[self.players[cur]], (0.04 + (self.g.combo as f32 + ex.len() as f32) * 0.025).min(0.18), now);
                 if self.after != After::TurnStart { self.gain = Some((cur, self.g.orbs[cur] - self.orbs_before)); }
+                if self.g.combo >= 3 || ex.len() >= 4 { self.shake = Some((now, self.g.combo >= 6 || ex.len() >= 8)); } // web triggerShake
                 self.phase = Phase::Fly { before, ex, t0: now }
             }
             None => {
@@ -490,7 +494,7 @@ impl Play {
             }
         }
         match &self.phase {
-            Phase::Elim { p, t0 } if now - t0 >= ELIM => {
+            Phase::Elim { p, t0 } if now - t0 >= (if self.low { 0. } else { ELIM }) => {
                 self.g.eliminate(*p);
                 self.phase = Phase::Idle;
                 self.ai_ready_at = now;
@@ -538,16 +542,26 @@ impl Play {
         self.g.over = false;
     }
 
+    /// The web's screen-shake keyframes (small 0.22 s / large 0.32 s), eased per segment; shared by grid and combo.
+    fn shake_off(&self, now: f64, cs: f32, on: bool) -> (f32, f32) {
+        const SM: [(f32, f32, f32); 6] = [(0., 0., 0.), (0.2, -3., 2.), (0.4, 3., -2.), (0.6, -2., -3.), (0.8, 2., 3.), (1., 0., 0.)];
+        const LG: [(f32, f32, f32); 8] = [(0., 0., 0.), (0.15, -6., 4.), (0.3, 5., -5.), (0.45, -4., 6.), (0.6, 6., -3.), (0.75, -5., -4.), (0.9, 3., 5.), (1., 0., 0.)];
+        let Some((t0, big)) = self.shake else { return (0., 0.) };
+        let k = ((now - t0) / if big { 0.32 } else { 0.22 }) as f32;
+        if !on || !(0. ..1.).contains(&k) { return (0., 0.); }
+        let pts: &[(f32, f32, f32)] = if big { &LG[..] } else { &SM[..] };
+        let i = pts.iter().rposition(|p| p.0 <= k).unwrap_or(0).min(pts.len() - 2);
+        let (a, b) = (pts[i], pts[i + 1]);
+        let u = ((k - a.0) / (b.0 - a.0)).clamp(0., 1.);
+        let u = 1. - (1. - u) * (1. - u);
+        let s = (cs / 40.).max(1.); // the web's px are for ~40 px cells
+        ((a.1 + (b.1 - a.1) * u) * s, (a.2 + (b.2 - a.2) * u) * s)
+    }
+
     fn draw(&self, now: f64, mut board: Rect, st: &Settings) {
         let g = &self.g;
-        if st.shake && !st.low_gfx {
-            if let Phase::Fly { ex, t0, .. } = &self.phase {
-                let t = ((now - t0) / FLY) as f32;
-                let amp = ((g.combo as f32) * 0.8 + ex.len() as f32 * 0.3).min(6.) * (1. - t).max(0.);
-                board.x += (now as f32 * 90.).sin() * amp;
-                board.y += (now as f32 * 70.).cos() * amp;
-            }
-        }
+        let (sx, sy) = self.shake_off(now, board.w / g.cols as f32, st.shake && !st.low_gfx);
+        board.x += sx; board.y += sy;
         let cs = board.w / g.cols as f32;
         let shown: &Vec<Cell> = if let Phase::Fly { before, .. } = &self.phase { before } else { &g.grid };
         let cur = self.color(g.current);
@@ -680,7 +694,7 @@ impl Play {
                 }
             }
         }
-        for &(i, t0, c) in &self.flashes {
+        for &(i, t0, c) in self.flashes.iter().filter(|_| !st.low_gfx) {
             let age = ((now - t0) / 0.6) as f32;
             if age >= 1. { continue; }
             let (r, cc) = (i / g.cols, i % g.cols);
@@ -750,7 +764,7 @@ struct OnlineUi {
     stage: Stage, focus: &'static str,
     code: String, pw: String, name: String,
     size: usize, players: usize, timed: u32, nuclear: bool,
-    status: String, busy: bool,
+    status: String, busy: bool, need_pw: bool,
     room: Value, room_code: String, slot: usize, host: bool,
 }
 impl OnlineUi {
@@ -758,7 +772,7 @@ impl OnlineUi {
         OnlineUi {
             stage: if name.is_empty() { Stage::Name } else { Stage::Menu }, focus: "",
             code: String::new(), pw: String::new(), name: name.to_string(), size: 8, players: 2, timed: 0, nuclear: false,
-            status: String::new(), busy: false, room: Value::Null, room_code: String::new(), slot: 0, host: false,
+            status: String::new(), busy: false, need_pw: false, room: Value::Null, room_code: String::new(), slot: 0, host: false,
         }
     }
 }
@@ -792,10 +806,12 @@ async fn main() {
     let mut st = Settings::load();
     let mut music = Music::new();
     let mut sfx = Sfx::new(music.handle.clone(), st.sfx);
-    let mut setup = Setup { modes: [0; 8], order: vec![], rows: 8, cols: 8, custom: false, timed: 0, nuclear: false, nr_t: -10. };
+    let mut setup = Setup::fresh();
+    let (mut leave_ask, mut ng_at): (bool, Option<f64>) = (false, None); // back/Esc confirm; two-tap New Game
     let mut screen = Screen::Intro(Box::new(Intro::new(get_time(), screen_width(), screen_height())));
     let mut wanted: &'static str;
     let mut show_settings = false;
+    let mut settings_t = 0f32; // slide-in progress of the settings panel
     let mut roster = roster::Roster::default();
     let mut net: Option<Net> = None;
 
@@ -807,6 +823,8 @@ async fn main() {
         let mut next: Option<Screen> = None;
         let mut typed: Vec<char> = vec![];
         while let Some(c) = get_char_pressed() { if !c.is_control() { typed.push(c); } }
+        ui::block_input(show_settings); // the panel sits on top; the screen under it keeps running but ignores input
+        if show_settings { typed.clear(); }
         wanted = match &screen { Screen::Game(p) if p.online.is_some() => "multiplayer", Screen::Game(_) => "singleplayer", _ => "menu" };
 
         // network events
@@ -814,7 +832,14 @@ async fn main() {
             while let Some(e) = n.poll() {
                 match (e, &mut screen) {
                     (Evt::Joined { code, slot, host }, Screen::Online(u)) => { u.stage = Stage::Waiting; u.room_code = code; u.slot = slot; u.host = host; u.status.clear(); u.busy = false; }
-                    (Evt::Err(msg), Screen::Online(u)) => { u.status = msg; u.busy = false; }
+                    (Evt::Err(msg), Screen::Online(u)) => {
+                        u.busy = false;
+                        if msg == net::NEEDS_PW && !u.need_pw { u.need_pw = true; u.status.clear(); u.focus = "pw"; } // first try: just reveal the field
+                        else {
+                            u.status = if msg == net::NEEDS_PW { "Incorrect password. Try again.".into() } else { msg };
+                            if u.need_pw { u.pw.clear(); u.focus = "pw"; }
+                        }
+                    }
                     (Evt::Err(msg), Screen::Game(p)) => { if p.notice.is_empty() || p.notice.starts_with("connection") { p.notice = msg; } }
                     (Evt::Room(v), Screen::Online(u)) => { u.room = v; }
                     (Evt::RoomGone, Screen::Online(u)) => { u.stage = Stage::Menu; u.status = "The host closed the room.".into(); }
@@ -830,7 +855,7 @@ async fn main() {
                             let sys = mg["system"] == true;
                             let c = mg["color"].as_str().and_then(|s| u32::from_str_radix(s.trim_start_matches('#'), 16).ok()).unwrap_or(0xffffff);
                             p.chat.push((mg["name"].as_str().unwrap_or("").to_string(), c, mg["text"].as_str().unwrap_or("").to_string(), sys));
-                            if !p.chat_open { p.chat_unread += 1; }
+                            if !p.chat_open { p.chat_unread += 1; sfx.ping(); }
                         }
                         let extra = p.chat.len().saturating_sub(120); p.chat.drain(..extra);
                     }
@@ -851,24 +876,6 @@ async fn main() {
 
         if roster.open {
             roster.frame(now, w, h);
-            music.play(wanted, now);
-            music.tick(now, st.music);
-            next_frame().await;
-            continue;
-        }
-        if show_settings {
-            let x = w / 2. - 230.;
-            card(x - 30., 160., 520., 440.);
-            title("Settings", w / 2., 120., 40.);
-            st.music = slider("Music volume", x, 215., 220., st.music);
-            st.sfx = slider("SFX volume", x, 265., 220., st.sfx);
-            sfx.vol = st.sfx;
-            let row = |label: &str, y: f32, on: bool| { draw_text(label, x, y + 7., 22., col(TEXT, 1.)); toggle(x + 420., y - 11., on) };
-            if row("Low graphics", 315., st.low_gfx) { st.low_gfx = !st.low_gfx; }
-            if row("Screen shake", 360., st.shake) { st.shake = !st.shake; }
-            if row("Colorblind icons", 405., st.colorblind) { st.colorblind = !st.colorblind; }
-            if button(&format!("Orb style: {}", ["Glow", "Flat", "Number"][st.skin as usize]), x, 440., 460., 44., GRAY) { st.skin = (st.skin + 1) % 3; }
-            if button("Done", w / 2. - 80., 520., 160., 48., col(0x1fd97a, 1.)) { show_settings = false; st.save(); }
             music.play(wanted, now);
             music.tick(now, st.music);
             next_frame().await;
@@ -1008,7 +1015,7 @@ async fn main() {
                     Stage::Menu => {
                         text_c(&format!("Playing as {}", st.name), cx, 200., 26., GRAY);
                         if button("Create room", cx - 130., 240., 260., 52., WHITE) { u.stage = Stage::Create; u.status.clear(); }
-                        if button("Join with code", cx - 130., 306., 260., 52., WHITE) { u.stage = Stage::Join; u.status.clear(); u.focus = "code"; }
+                        if button("Join with code", cx - 130., 306., 260., 52., WHITE) { u.stage = Stage::Join; u.status.clear(); u.focus = "code"; u.need_pw = false; u.pw.clear(); }
                         if button(if u.busy { "Searching…" } else { "Join random room" }, cx - 130., 372., 260., 52., WHITE) && !u.busy {
                             u.busy = true; u.status = "Searching for open rooms…".into();
                             n.send(Cmd::Random { name: st.name.clone() });
@@ -1039,12 +1046,13 @@ async fn main() {
                     }
                     Stage::Join => {
                         field("code", "Room code", cx - 160., 230., 320., &mut u.code, &mut u.focus, &typed, 6, true);
-                        field("pw", "Password (if the room has one)", cx - 160., 310., 320., &mut u.pw, &mut u.focus, &typed, 20, false);
-                        if button(if u.busy { "Joining…" } else { "Join" }, cx - 110., 380., 220., 52., col(0x1fd97a, 1.)) && !u.busy {
+                        if u.need_pw { field("pw", "Room password", cx - 160., 310., 320., &mut u.pw, &mut u.focus, &typed, 20, false); }
+                        let jy = if u.need_pw { 380. } else { 310. };
+                        if button(if u.busy { "Joining…" } else { "Join" }, cx - 110., jy, 220., 52., col(0x1fd97a, 1.)) && !u.busy {
                             u.busy = true;
                             n.send(Cmd::Join { code: u.code.clone(), password: u.pw.clone(), name: st.name.clone() });
                         }
-                        if button("Back", cx - 110., 446., 220., 44., GRAY) { u.stage = Stage::Menu; u.status.clear(); }
+                        if button("Back", cx - 110., jy + 66., 220., 44., GRAY) { u.stage = Stage::Menu; u.status.clear(); }
                     }
                     Stage::Waiting => {
                         text_c("Room code", cx, 190., 24., GRAY);
@@ -1110,6 +1118,7 @@ async fn main() {
                 let top = if nuke { 190. } else { 150. };
                 let side = (w - 40.).min(h - top - 110.).max(200.);
                 let board = Rect::new((w - side) / 2., top, side, side);
+                p.low = st.low_gfx;
                 p.update(now, dt, board, &mut sfx);
                 if let Some(n) = &net { for c in p.cmds.drain(..) { n.send(c); } }
 
@@ -1149,14 +1158,11 @@ async fn main() {
                         text_c(CHARS[nr.chars[i] % 8].0, x, 134., 15., col(p.color(i), a));
                         if let Some(ab) = p.g.current_ability(i) { text_c(ab.name(), x, 150., 14., col(if full { 0xffffff } else { 0x8888aa }, a)); }
                         let mut tags = vec![];
-                        if nr.ice_wall[i] { tags.push("ICE".to_string()); }
-                        if nr.static_field[i] { tags.push("STATIC".to_string()); }
                         if nr.surge[i] > 0 { tags.push(format!("SURGE {}", nr.surge[i])); }
-                        if nr.blackout[i] { tags.push("OUT".to_string()); }
                         for (k, t) in tags.iter().enumerate() { text_c(t, x, 168. + k as f32 * 12. + if p.clocks.is_empty() { 0. } else { 14. }, 12., col(0xffcc00, a)); }
                         // card interaction
                         let (mx, my) = mouse_position();
-                        let over_card = (mx - x).abs() < sp / 2. && my > 22. && my < 156.;
+                        let over_card = !show_settings && (mx - x).abs() < sp / 2. && my > 22. && my < 156.;
                         let cyc = p.sandbox && !dead && arrow_btn(x + sp / 2. - 26., 26., 20., false);
                         if cyc { cycle = Some(i); }
                         if over_card {
@@ -1164,12 +1170,15 @@ async fn main() {
                             let tx = (x - cw / 2.).clamp(10., w - cw - 10.);
                             let ty = top + 6.;
                             let ab = p.g.current_ability(i);
+                            // the web only shows the hint for a full meter on a human player, and not mid-targeting
+                            if nr.meter[i] >= METER_MAX && p.ai[i] == 0 && p.targeting.is_none() {
                             draw_rectangle(tx, ty, cw, chh, Color::new(0.04, 0.04, 0.09, 0.96));
                             draw_rectangle_lines(tx, ty, cw, chh, 2., col(p.color(i), 1.));
                             if let Some(ab) = ab {
                                 draw_text(&format!("{} - {}", CHARS[nr.chars[i] % 8].0, ab.name()), tx + 10., ty + 20., 20., col(p.color(i), 1.));
                                 for (k, line) in wrap(ab.blurb(), 15, cw - 20.).iter().take(2).enumerate() { draw_text(line, tx + 10., ty + 40. + k as f32 * 16., 15., WHITE); }
                                 draw_text(&format!("Meter {}%", nr.meter[i]), tx + 10., ty + chh - 6., 14., GRAY);
+                            }
                             }
                             if is_mouse_button_pressed(MouseButton::Left) && !cyc { p.card_click(i, now, &mut sfx); }
                         }
@@ -1179,10 +1188,10 @@ async fn main() {
                     }
                 }
                 if let Some(i) = cycle { p.cycle_color(i); }
-                if p.targeting.is_some() {
-                    if is_mouse_button_pressed(MouseButton::Right) || is_key_pressed(KeyCode::Escape) { p.targeting = None; }
+                if p.g.combo >= 2 && !p.g.over {
+                    let (sx, sy) = p.shake_off(now, board.w / p.g.cols as f32, st.shake && !st.low_gfx);
+                    text_c(&format!("{}x COMBO", p.g.combo), 90. + sx, 60. + sy, 26., col(p.color(p.g.current), 1.));
                 }
-                if p.g.combo >= 2 && !p.g.over { text_c(&format!("{}x COMBO", p.g.combo), 90., 60., 26., col(p.color(p.g.current), 1.)); }
                 p.draw(now, board, &st);
                 if let Some(o) = &p.online {
                     if !p.g.over {
@@ -1201,17 +1210,12 @@ async fn main() {
                 }
 
                 let by = board.y + side + 24.;
+                let mut cancel = false;
                 if let Some(t) = &p.targeting {
-                    let hint = match (t.ability.targeting(), t.phase) {
-                        (Targeting::Player, _) => "Click an opponent's card".to_string(),
-                        (Targeting::Cell2Own, 1) => format!("{}: click one of your cells", t.ability.name()),
-                        (Targeting::Cell2Own, _) => format!("{}: click an empty cell to move it to", t.ability.name()),
-                        (Targeting::Cell2Any, 1) => format!("{}: click the first cell", t.ability.name()),
-                        (Targeting::Cell2Any, _) => format!("{}: click the second cell", t.ability.name()),
-                        _ => format!("{}: click a target", t.ability.name()),
-                    };
-                    text_c(&format!("{hint}   (Esc / right-click cancels)"), w / 2., by + 66., 22., WHITE);
+                    text_c(&t.ability.target_hint(t.phase), w / 2., by + 66., 22., WHITE);
+                    cancel = button("Cancel", w / 2. - 60., by + 78., 120., 36., GRAY);
                 }
+                if cancel { p.targeting = None; }
                 if p.online.is_some() {
                     if now < p.toast.1 { text_c(&p.toast.0, w / 2., h - 40., 24., WHITE); }
                     let label = if p.chat_unread > 0 { format!("Chat ({})", p.chat_unread) } else { "Chat".to_string() };
@@ -1247,11 +1251,28 @@ async fn main() {
                         p.chat_input = buf;
                     } else { p.block = None; }
                 }
+                let mut exit = false;
                 if p.online.is_none() {
                     if button("Undo", w / 2. - 150., by, 140., 44., GRAY) { p.undo(); }
-                    if button("Menu", w / 2. + 10., by, 140., 44., GRAY) { next = Some(Screen::Menu); }
-                } else if !(p.g.over && matches!(p.phase, Phase::Idle)) && button("Leave game", w / 2. - 150., by, 160., 44., GRAY) {
-                    if let Some(n) = &net { n.send(Cmd::Leave { in_game: true, name: st.name.clone() }); }
+                    let sure = ng_at.map_or(false, |t| now - t < 3.); // second tap within 3 s confirms
+                    if button(if sure { "Confirm?" } else { "New Game" }, w / 2. + 10., by, 140., 44., if sure { col(0xff3355, 1.) } else { GRAY }) {
+                        if sure { exit = true; } else { ng_at = Some(now); }
+                    }
+                } else if !(p.g.over && matches!(p.phase, Phase::Idle)) && button("Leave game", w / 2. - 150., by, 160., 44., GRAY) { exit = true; }
+                if show_settings { p.block = Some(Rect::new(0., 0., w, h)); }
+                if is_key_pressed(KeyCode::Escape) && !show_settings {
+                    if p.g.over && matches!(p.phase, Phase::Idle) { exit = true; } else { leave_ask = !leave_ask; }
+                }
+                if leave_ask {
+                    p.block = Some(Rect::new(0., 0., w, h)); // no board clicks behind the dialog
+                    draw_rectangle(0., 0., w, h, Color::new(0., 0., 0., 0.65));
+                    text_c("Leave the game?", w / 2., h / 2. - 40., 36., WHITE);
+                    text_c(if p.online.is_some() { "You will disconnect from the room." } else { "Your progress will be lost." }, w / 2., h / 2. - 6., 22., GRAY);
+                    if button("Leave", w / 2. - 150., h / 2. + 20., 140., 48., col(0xff3355, 1.)) { exit = true; }
+                    if button("Stay", w / 2. + 10., h / 2. + 20., 140., 48., GRAY) { leave_ask = false; }
+                }
+                if exit {
+                    if p.online.is_some() { if let Some(n) = &net { n.send(Cmd::Leave { in_game: true, name: st.name.clone() }); } }
                     next = Some(Screen::Menu);
                 }
 
@@ -1259,21 +1280,35 @@ async fn main() {
                     draw_rectangle(0., 0., w, h, Color::new(0., 0., 0., 0.7));
                     let wi = p.g.winner().unwrap_or(0);
                     let c = col(p.color(wi), 1.);
-                    text_c(&format!("{} wins!", p.online.as_ref().map_or(NAMES[p.players[wi]].to_string(), |o| o.names[wi].clone())), w / 2., h / 2. - 40., 64., c);
-                    text_c(&format!("Turns: {}   Biggest chain: {}", p.g.turn + 1, p.g.max_combo), w / 2., h / 2. + 10., 28., WHITE);
+                    let wname = p.online.as_ref().map_or(NAMES[p.players[wi]].to_string(), |o| o.names[wi].clone());
+                    text_c("Winner!", w / 2., h / 2. - 100., 22., GRAY);
+                    text_c(&format!("{wname}{} wins!", if p.ai[wi] != 0 { " (AI)" } else { "" }), w / 2., h / 2. - 50., 64., c);
+                    text_c("All opponents eliminated", w / 2., h / 2. - 14., 22., GRAY);
+                    let (px, py, pw) = (w / 2. - 140., h / 2. + 6., 280.);
+                    draw_rectangle(px, py, pw, 80., col(0x13132a, 1.));
+                    draw_rectangle_lines(px, py, pw, 80., 2., Color::new(c.r, c.g, c.b, 0.45)); // winner-coloured border
+                    let row = |l: &str, v: &str, y: f32, vc: Color| { draw_text(l, px + 14., y, 20., GRAY); draw_text(v, px + pw - 14. - measure_text(v, None, 20, 1.).width, y, 20., vc); };
+                    row("Total Turns", &(p.g.turn + 1).to_string(), py + 26., WHITE);
+                    if p.g.max_combo > 0 {
+                        row("Biggest Chain", &format!("{}x", p.g.max_combo), py + 52., WHITE);
+                        let by_ = p.g.max_combo_by.min(p.players.len() - 1);
+                        let who = p.online.as_ref().map_or(NAMES[p.players[by_]].to_string(), |o| o.names[by_].clone());
+                        let who = format!("by {who}");
+                        draw_text(&who, px + pw - 14. - measure_text(&who, None, 16, 1.).width, py + 72., 16., col(p.color(by_), 1.));
+                    } else { row("Biggest Chain", "—", py + 52., WHITE); }
                     if p.online.is_none() {
-                        if button("Play again", w / 2. - 150., h / 2. + 50., 140., 48., c) { next = Some(Screen::Game(Box::new(Play::new(&setup)))); }
-                        if button("Menu", w / 2. + 10., h / 2. + 50., 140., 48., GRAY) { next = Some(Screen::Menu); }
+                        if button("Rematch", w / 2. - 150., h / 2. + 104., 140., 48., c) { next = Some(Screen::Game(Box::new(Play::new(&setup)))); }
+                        if button("Exit", w / 2. + 10., h / 2. + 104., 140., 48., GRAY) { next = Some(Screen::Menu); }
                     } else {
                         let can_vote = !p.left_during && p.my_vote.is_none();
                         let status = if p.left_during { "Rematch unavailable: a player left" }
                             else if p.my_vote == Some(true) { "Waiting for everyone to accept the rematch..." } else { "" };
-                        if !status.is_empty() { text_c(status, w / 2., h / 2. + 50., 22., if p.left_during { GRAY } else { WHITE }); }
-                        let ly = h / 2. + 70.;
+                        if !status.is_empty() { text_c(status, w / 2., h / 2. + 98., 22., if p.left_during { GRAY } else { WHITE }); }
+                        let ly = h / 2. + 112.;
                         if can_vote {
                             if button("Rematch", w / 2. - 150., ly, 140., 48., c) { p.vote(true); }
-                            if button("Leave game", w / 2. + 10., ly, 140., 48., GRAY) { p.leave = true; }
-                        } else if button("Leave game", w / 2. - 70., ly, 140., 48., GRAY) { p.leave = true; }
+                            if button("Exit", w / 2. + 10., ly, 140., 48., GRAY) { p.leave = true; }
+                        } else if button("Exit", w / 2. - 70., ly, 140., 48., GRAY) { p.leave = true; }
                         if p.my_vote == Some(true) {
                             let votes = net::items(&p.rematch);
                             for i in 0..p.players.len() {
@@ -1307,7 +1342,38 @@ async fn main() {
             }
             if let Some(n) = &net { for c in p.cmds.drain(..) { n.send(c); } }
         }
-        if let Some(s) = next { screen = s; }
+        if let Some(s) = next {
+            if matches!(screen, Screen::Game(_)) && matches!(s, Screen::Menu) { setup = Setup::fresh(); } // Exit goes to a clean setup, like the web's goSetup
+            leave_ask = false; ng_at = None;
+            screen = s;
+        }
+        ui::block_input(false);
+        settings_t = (settings_t + if show_settings { 1. } else { -1. } * dt as f32 / 0.18).clamp(0., 1.);
+        if settings_t > 0. {
+            let (pw, ph) = (460f32.min(w - 20.), 440f32);
+            let (px, py) = (w / 2. - pw / 2., ((h - ph) / 2.).max(10.) + (1. - settings_t) * 24.);
+            draw_rectangle(0., 0., w, h, Color::new(0., 0., 0., 0.55 * settings_t));
+            card(px, py, pw, ph);
+            draw_spaced(ui::Face::Bold, "SETTINGS", px + 24., py + 38., 22., 0.12, col(ui::TEXT, 1.));
+            let (lx, rx) = (px + 24., px + pw - 24.);
+            let mut y = py + 66.;
+            let (dim, text) = (col(ui::DIM, 1.), col(ui::TEXT, 1.));
+            let label = |s: &str, y: f32| draw_spaced(ui::Face::Mono, &s.to_uppercase(), lx, y, 11., 0.22, dim);
+            let name = |icon: u8, s: &str, y: f32| { mode_icon(icon, lx + 8., y - 6., text); draw_text(s, lx + 28., y, 20., text); };
+            label("Audio", y); y += 38.;
+            name(5, "Music Volume", y); st.music = ui::slider_at(rx - 190., y - 6., 140., st.music); y += 46.;
+            name(6, "SFX Volume", y); st.sfx = ui::slider_at(rx - 190., y - 6., 140., st.sfx); sfx.vol = st.sfx; y += 52.;
+            label("Graphics", y); y += 38.;
+            name(7, "Low Graphics", y); if toggle(rx - 40., y - 17., st.low_gfx) { st.low_gfx = !st.low_gfx; } y += 46.;
+            name(8, "Screen Shake", y); if toggle(rx - 40., y - 17., st.shake) { st.shake = !st.shake; } y += 46.;
+            name(9, "Orb Style", y);
+            if let Some(k) = ui::segmented(&["Glow", "Flat", "Number"], rx - 240., y - 20., 240., 32., st.skin as usize) { st.skin = k as u8; } y += 52.;
+            label("Accessibility", y); y += 38.;
+            name(10, "Colorblind Mode", y); if toggle(rx - 40., y - 17., st.colorblind) { st.colorblind = !st.colorblind; }
+            let outside = !(px..=px + pw).contains(&mouse_position().0) || !(py..=py + ph).contains(&mouse_position().1);
+            let x_hit = button("X", px + pw - 56., py + 12., 40., 36., GRAY);
+            if show_settings && (x_hit || is_key_pressed(KeyCode::Escape) || (settings_t > 0.5 && outside && is_mouse_button_pressed(MouseButton::Left))) { show_settings = false; st.save(); }
+        }
         if !matches!(&screen, Screen::Intro(i) if i.leaving.is_none()) { music.play(wanted, now); } // music starts on the first tap
         music.tick(now, st.music);
         next_frame().await;
@@ -1317,6 +1383,20 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screen_shake_is_a_short_fixed_burst_and_respects_the_setting() {
+        let mut p = Play::new(&Setup { order: vec![0, 1], ..Setup::fresh() });
+        assert_eq!(p.shake_off(1., 40., true), (0., 0.), "idle: no shake");
+        p.shake = Some((10., false));
+        let (x, y) = p.shake_off(10. + 0.2 * 0.22, 40., true); // 20 % keyframe of the small shake
+        assert!((x + 3.).abs() < 0.01 && (y - 2.).abs() < 0.01, "got {x},{y}");
+        assert_eq!(p.shake_off(10.1, 40., false), (0., 0.), "setting off");
+        assert_eq!(p.shake_off(10.5, 40., true), (0., 0.), "small shake is over after 0.22 s");
+        p.shake = Some((10., true));
+        assert_ne!(p.shake_off(10.2, 40., true), (0., 0.));
+        assert_eq!(p.shake_off(10.4, 40., true), (0., 0.), "large shake is over after 0.32 s");
+    }
 
     #[test]
     fn crit_shake_follows_the_web_keyframes() {
