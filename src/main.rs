@@ -16,7 +16,7 @@ use nr::{Ability, Flow, Target, Targeting, CHARS, METER_MAX};
 use online::{deadline_from, load_into, serialize, timers_from, TURN_SECS};
 use serde_json::Value;
 use sound::Sfx;
-use ui::{arrow_btn, blobs, button, card, col, draw_spaced, draw_text, mode_icon, spaced_width, logo, measure_text, pill, spaced_c, text_c, title, toggle, Face, DIM, TEXT};
+use ui::{arrow_btn, blobs, button, card, col, draw_spaced, draw_text, glow, mode_icon, rrect, spaced_width, logo, measure_text, pill, rrect_lines, spaced_c, text_c, title, toggle, Face, DIM, TEXT};
 use std::collections::VecDeque;
 use std::sync::mpsc::{channel, Receiver};
 
@@ -192,6 +192,9 @@ struct Play {
     gain_commit: Option<(usize, i32, f64)>,
     orbs_before: i32,
     targeting: Option<Tgt>,
+    won_at: f64,                     // win card pop-in start; -1 = game not over
+    born: f64,                       // first drawn at (grid entrance animation); -1 = not yet
+    left_side: Option<(String, u32, f64)>, // "X left the game" side panel: name, colour, shown at
     low: bool,                       // low graphics: skip the elimination animation
     shake: Option<(f64, bool)>,      // screen shake start time, large?
     flashes: Vec<(usize, f64, u32)>, // cell index, start time, colour: ability impact rings
@@ -216,7 +219,7 @@ impl Play {
             online: None, inbox: VecDeque::new(), discs: VecDeque::new(), remote_final: None, mine: false,
             last_move: None, pending_ability: None, cmds: vec![], seq: 0, deadline: 0., notice: String::new(),
             elim_push: false, chat: vec![], chat_open: false, chat_unread: 0, chat_input: String::new(), chat_focus: "",
-            rematch: Value::Null, my_vote: None, vote_deadline: 0., left_during: false, toast: (String::new(), 0.), block: None, start_clock: 0., leave: false, after: After::Move, ambient: (0, 0., -10.), sandbox: false, gain: None, gain_commit: None, orbs_before: 0, targeting: None, flashes: vec![], low: false, shake: None, pops: vec![], pings: vec![],
+            rematch: Value::Null, my_vote: None, vote_deadline: 0., left_during: false, toast: (String::new(), 0.), block: None, start_clock: 0., leave: false, after: After::Move, ambient: (0, 0., -10.), sandbox: false, gain: None, gain_commit: None, orbs_before: 0, targeting: None, flashes: vec![], won_at: -1., born: -1., left_side: None, low: false, shake: None, pops: vec![], pings: vec![],
             clocks: if s.timed > 0 { vec![s.timed as f64; s.order.len()] } else { vec![] },
         }
     }
@@ -245,7 +248,7 @@ impl Play {
             last_move: None, pending_ability: None, cmds: vec![], seq: room["state"]["moveSeq"].as_i64().unwrap_or(1),
             deadline: deadline_from(&room["state"], now), notice: String::new(),
             elim_push: false, chat, chat_open: false, chat_unread: 0, chat_input: String::new(), chat_focus: "",
-            rematch: Value::Null, my_vote: None, vote_deadline: 0., left_during: false, toast: (String::new(), 0.), block: None, start_clock, leave: false, after: After::Move, ambient: (0, 0., -10.), sandbox: false, gain: None, gain_commit: None, orbs_before: 0, targeting: None, flashes: vec![], low: false, shake: None, pops: vec![], pings: vec![],
+            rematch: Value::Null, my_vote: None, vote_deadline: 0., left_during: false, toast: (String::new(), 0.), block: None, start_clock, leave: false, after: After::Move, ambient: (0, 0., -10.), sandbox: false, gain: None, gain_commit: None, orbs_before: 0, targeting: None, flashes: vec![], won_at: -1., born: -1., left_side: None, low: false, shake: None, pops: vec![], pings: vec![],
         }
     }
     fn color(&self, p: usize) -> u32 { COLORS[self.players[p]] }
@@ -565,32 +568,56 @@ impl Play {
         let cs = board.w / g.cols as f32;
         let shown: &Vec<Cell> = if let Phase::Fly { before, .. } = &self.phase { before } else { &g.grid };
         let cur = self.color(g.current);
+        let (mut tint_cells, mut dim_cells): (Vec<(f32, f32, f32)>, Vec<(f32, f32, f32)>) = (vec![], vec![]);
+        let mut pill_draws: Vec<(f32, f32, String, u32)> = vec![]; // NR status pills: centre x, top y, text, colour
+        let mut orbs: Vec<(f32, f32, f32, u32, f32)> = vec![]; // drawn after every cell so glows aren't cut by neighbours
+        rrect(board.x - 8., board.y - 8., board.w + 16., board.h + 16., 10., col(ui::CARD, 1.));
+        rrect_lines(board.x - 8., board.y - 8., board.w + 16., board.h + 16., 10., 1.5, col(ui::BORDER, 1.));
+        let (mx_, my_) = mouse_position();
         for r in 0..g.rows {
             for c in 0..g.cols {
                 let (x, y) = (board.x + c as f32 * cs, board.y + r as f32 * cs);
-                draw_rectangle(x, y, cs, cs, col(0x090914, 1.));
-                draw_rectangle_lines(x, y, cs, cs, 2., col(cur, if g.over { 0.15 } else { 0.55 }));
-                if let Some(nr) = &g.nr {
-                    let nc = nr.cells[r * g.cols + c];
-                    if nc.frozen > 0 {
-                        draw_rectangle(x + 1., y + 1., cs - 2., cs - 2., col(0x66ddff, 0.22));
-                        draw_rectangle_lines(x + 2., y + 2., cs - 4., cs - 4., 3., col(0x66ddff, 0.9));
-                        draw_text(&format!("{}", nc.frozen), x + 6., y + 16., 18., col(0xaaeeff, 1.));
-                    }
-                    if nc.ignite > 0 {
-                        draw_rectangle_lines(x + 2., y + 2., cs - 4., cs - 4., 3., col(0xff7a1a, 0.6 + 0.4 * ((now as f32 * 6.).sin() * 0.5 + 0.5)));
-                        draw_text(&format!("{}", nc.ignite), x + cs - 16., y + cs - 8., 18., col(0xffaa55, 1.));
-                    }
-                    if nc.backdraft >= 0 { draw_circle_lines(x + cs - 12., y + 12., 6., 2., col(COLORS[self.players[nc.backdraft as usize]], 1.)); }
-                    if nc.infect >= 0 { draw_circle(x + 12., y + cs - 12., 5., col(COLORS[self.players[nc.infect as usize]], 1.)); }
-                }
-                if let (Some(t), Phase::Idle) = (&self.targeting, &self.phase) {
-                    if t.ability.targeting() != Targeting::Player && g.target_valid(t.ability, g.current, t.phase, r, c) {
-                        draw_rectangle(x, y, cs, cs, col(cur, 0.14));
-                    }
-                    if t.first == Some((r, c)) { draw_rectangle_lines(x + 3., y + 3., cs - 6., cs - 6., 3., WHITE); }
+                // web grid entrance: each cell scales/fades in 0.32 s, staggered by (r+c)*22 ms
+                let et = if self.born < 0. || st.low_gfx { 1. } else { ((now - self.born) as f32 - (r + c) as f32 * 0.022) / 0.32 };
+                if et < 1. {
+                    if et > 0. { let e = 1. - (1. - et) * (1. - et); let s = 0.55 + 0.45 * e; let m = cs * (1. - s) / 2.; rrect(x + 1. + m, y + 1. + m, (cs - 2.) * s, (cs - 2.) * s, 5., col(0x090914, e)); }
+                    continue;
                 }
                 let cell = shown[r * g.cols + c];
+                let own = !g.over && cell.count > 0 && cell.owner >= 0 && cell.owner as usize == g.current;
+                let hover = matches!(self.phase, Phase::Idle) && !g.over && mx_ >= x && mx_ < x + cs && my_ >= y && my_ < y + cs;
+                // 2 px gap between cells, radius 5 (the web grid)
+                let (gx, gy, gs) = (x + 1., y + 1., cs - 2.);
+                rrect(gx, gy, gs, gs, 5., col(if hover { 0x111125 } else { 0x090914 }, 1.));
+                if own {
+                    let (b, cc) = (col(0x111122, 1.), col(cur, 1.));
+                    rrect(gx, gy, gs, gs, 5., col(cur, 0.08));
+                    if st.skin == 0 && !st.low_gfx { // web: box-shadow 0 0 10px 2px + faint inset glow (flat skin and low graphics drop it)
+                        for k in 0..4 { let d = k as f32 * 2.5 + 1.; draw_rectangle_lines(x - d, y - d, cs + 2. * d, cs + 2. * d, 2.5, col(cur, 0.20 * (1. - k as f32 / 4.))); }
+                        for k in 0..3 { let d = 2. + k as f32 * 2.; draw_rectangle_lines(x + d, y + d, cs - 2. * d, cs - 2. * d, 2., col(cur, 0.07)); }
+                    }
+                    rrect_lines(gx, gy, gs, gs, 5., 1.5, Color::new(b.r + (cc.r - b.r) * 0.6, b.g + (cc.g - b.g) * 0.6, b.b + (cc.b - b.b) * 0.6, 1.));
+                } else {
+                    rrect_lines(gx, gy, gs, gs, 5., 1.5, col(if hover { 0x1e1e40 } else { 0x111122 }, 1.));
+                }
+                if let Some(nr) = &g.nr {
+                    let nc = nr.cells[r * g.cols + c];
+                    let occ = cell.count > 0;
+                    let mut top_pills: Vec<(String, u32)> = vec![];
+                    if nc.frozen > 0 && occ { tint_cells.push((gx, gy, gs)); top_pills.push((if nc.frozen > 1 { format!("FRZ×{}", nc.frozen) } else { "FRZ".into() }, 0x00ddff)); }
+                    if nc.infect >= 0 && occ { top_pills.push(("NFCT".into(), 0xaaff33)); }
+                    if nc.backdraft >= 0 && occ && nc.backdraft as i32 == cell.owner as i32 { top_pills.push(("EMBR".into(), 0xff6633)); }
+                    let psz = (cs * 0.16).clamp(8., 11.);
+                    for (k, (t, hex)) in top_pills.into_iter().enumerate() { pill_draws.push((x + cs / 2., gy + 2. + k as f32 * (psz * 1.5 + 3.), t, hex)); }
+                    if nc.ignite > 0 { pill_draws.push((x + cs / 2., gy + gs - 3. - psz * 1.5 - 2., format!("IGN×{}", nc.ignite), 0xff6633)); }
+                }
+                if let (Some(t), Phase::Idle) = (&self.targeting, &self.phase) {
+                    if t.ability.targeting() != Targeting::Player {
+                        if g.target_valid(t.ability, g.current, t.phase, r, c) { rrect_lines(gx + 1., gy + 1., gs - 2., gs - 2., 4., 2., Color::new(1., 1., 1., 0.7)); }
+                        else { dim_cells.push((gx, gy, gs)); }
+                    }
+                    if t.first == Some((r, c)) { rrect(gx, gy, gs, gs, 5., col(0xffcc00, 0.13)); rrect_lines(gx + 1., gy + 1., gs - 2., gs - 2., 4., 2., col(0xffcc00, 1.)); }
+                }
                 let crit = g.crit(r, c);
                 // like the web version: a cell at critical mass is drawn with what will remain after it explodes
                 let count = if cell.count >= crit { cell.count - crit } else { cell.count };
@@ -650,12 +677,26 @@ impl Play {
                 for (i, (dx, dy)) in ORB_POS[(count as usize).min(3)].iter().enumerate() {
                     let (rx, ry) = (dx * cn - dy * sn, dx * sn + dy * cn);
                     let tt = now as f32 * 3.0 + (r * 7 + c * 3 + i) as f32; // the gentle drift every orb has
-                    let (wx, wy) = if st.low_gfx { (0., 0.) } else { (tt.sin() * (1.0 + quiver), (tt * 1.3).cos() * (1.0 + quiver)) };
-                    let wob = if st.low_gfx { 1. } else if near { 1. + 0.28 * pulse(t, 0.55, 0.) } else { 1. + 0.18 * pulse(t, 2.4, [0., 0.2, 0.4][i.min(2)]) };
-                    orb(cx + (rx + wx) * k + sx, cy + (ry + wy) * k + sy, cs * 0.17 * scale * wob, oc, fade, st);
+                    let (wx, wy) = if st.low_gfx || st.skin == 1 { (0., 0.) } else { (tt.sin() * (1.0 + quiver), (tt * 1.3).cos() * (1.0 + quiver)) };
+                    let wob = if st.low_gfx || st.skin == 1 { 1. } else if near { 1. + 0.28 * pulse(t, 0.55, 0.) } else { 1. + 0.18 * pulse(t, 2.4, [0., 0.2, 0.4][i.min(2)]) };
+                    orbs.push((cx + (rx + wx) * k + sx, cy + (ry + wy) * k + sy, (cs * 0.26).clamp(7., 17.) / 2. * scale * wob, oc, fade)); // web orb: clamp(cell*0.26, 7, 17) px
+                }
+                if count > 3 { // the web's corner count once a cell holds more than three
+                    let (s, fs) = (count.to_string(), (cs * 0.2).max(10.));
+                    draw_spaced(Face::Bold, &s, x + cs - 4. - ui::spaced_width(Face::Bold, &s, fs, 0.), y + cs - 5., fs, 0., col(oc, fade));
                 }
             }
         }
+        for &(x, y, r, hex, a) in &orbs { orb(x, y, r, hex, a, st); }
+        for &(x, y, s) in &tint_cells { rrect(x, y, s, s, 5., Color::new(0., 0.05, 0.12, 0.40)); rrect(x, y, s, s, 5., Color::new(0., 0.78, 1., 0.15)); } // web nr-frozen
+        let psz = (cs * 0.16).clamp(8., 11.);
+        for (cx, y, t, hex) in &pill_draws {
+            let (pw, ph) = (ui::spaced_width(Face::Mono, t, psz, 0.05) + 8., psz * 1.5);
+            rrect(cx - pw / 2., *y, pw, ph, 3., col(*hex, 0.22));
+            rrect_lines(cx - pw / 2., *y, pw, ph, 3., 1., col(*hex, 0.5));
+            draw_spaced(Face::Mono, t, cx - pw / 2. + 4., y + ph * 0.74, psz, 0.05, col(*hex, 1.));
+        }
+        for &(x, y, s) in &dim_cells { rrect(x, y, s, s, 5., col(ui::CARD, 0.65)); } // web nr-invalid: opacity .35
         for &(i, t0) in &self.pings { // cellping: faint white wash that fades in 0.2 s
             let k = 1. - ((now - t0) / 0.2) as f32;
             if k > 0. { draw_rectangle(board.x + (i % g.cols) as f32 * cs, board.y + (i / g.cols) as f32 * cs, cs, cs, Color::new(1., 1., 1., 0.10 * k)); }
@@ -708,7 +749,7 @@ impl Play {
                 let (sx, sy) = (board.x + (c as f32 + 0.5) * cs, board.y + (r as f32 + 0.5) * cs);
                 for (nr, nc) in neighbors(g.rows, g.cols, r, c) {
                     let (dx, dy) = (board.x + (nc as f32 + 0.5) * cs, board.y + (nr as f32 + 0.5) * cs);
-                    orb(sx + (dx - sx) * e, sy + (dy - sy) * e, cs * 0.17 * (1. + 0.25 * t), self.color(owner), 1.0, st);
+                    orb(sx + (dx - sx) * e, sy + (dy - sy) * e, (cs * 0.22).floor().clamp(6., 14.) / 2. * (1. + 0.25 * t), self.color(owner), 1.0, st); // web: 6-14 px, 1 -> 1.25
                 }
             }
         }
@@ -734,8 +775,8 @@ fn pulse(t: f32, period: f32, offset: f32) -> f32 {
 
 fn orb(x: f32, y: f32, r: f32, hex: u32, a: f32, st: &Settings) {
     if st.skin == 0 && !st.low_gfx {
-        draw_circle(x, y, r * 1.9, col(hex, 0.10 * a));
-        draw_circle(x, y, r * 1.4, col(hex, 0.22 * a));
+        let sz = r * 2.; // the web's four layered shadows (0.9 / 2 / 4 / 6.5 x size), as stacked discs
+        for (d, al) in [(3.25, 0.035), (2.0, 0.07), (1.0, 0.14), (0.45, 0.28)] { draw_circle(x, y, r + sz * d, col(hex, al * a)); }
     }
     draw_circle(x, y, r, col(hex, a));
     if st.skin == 0 && !st.low_gfx { draw_circle(x - r * 0.3, y - r * 0.3, r * 0.35, Color::new(1., 1., 1., 0.35 * a)); }
@@ -807,6 +848,8 @@ async fn main() {
     let mut music = Music::new();
     let mut sfx = Sfx::new(music.handle.clone(), st.sfx);
     let mut setup = Setup::fresh();
+    let mut card_pop: Vec<(i32, f64)> = vec![]; // per player: last shown orb count + when it changed (count pop)
+    let mut combo_vis = (0u32, 0u32, -10f64, -10f64); // combo side display: number, colour, last bump, last seen
     let (mut leave_ask, mut ng_at): (bool, Option<f64>) = (false, None); // back/Esc confirm; two-tap New Game
     let mut screen = Screen::Intro(Box::new(Intro::new(get_time(), screen_width(), screen_height())));
     let mut wanted: &'static str;
@@ -863,8 +906,9 @@ async fn main() {
                     (Evt::Disc(d), Screen::Game(p)) => {
                         let pi = d["playerIndex"].as_u64().unwrap_or(99) as usize;
                         if p.online.as_ref().map_or(false, |o| o.me != pi) && pi < p.players.len() {
-                            p.notice = format!("{} left the game.", d["name"].as_str().unwrap_or("A player"));
-                            p.say(p.notice.clone());
+                            let nm = d["name"].as_str().unwrap_or("A player").to_string();
+                            p.left_side = Some((nm.clone(), p.color(pi), now));
+                            p.say(format!("{nm} left the game."));
                             p.left_during = true; p.cmds.push(Cmd::ClearRematch); p.rematch = Value::Null; p.my_vote = None;
                             p.discs.push_back(pi);
                         }
@@ -881,7 +925,7 @@ async fn main() {
             next_frame().await;
             continue;
         }
-        if !matches!(screen, Screen::Intro(_) | Screen::Menu) && button("Settings", w - 130., 14., 116., 36., GRAY) { show_settings = true; }
+        if !matches!(screen, Screen::Intro(_) | Screen::Menu | Screen::Game(_)) && button("Settings", w - 130., 14., 116., 36., GRAY) { show_settings = true; }
 
         match &mut screen {
             Screen::Intro(intro) => { if intro.frame(now, dt, w, h) { next = Some(Screen::Menu); } }
@@ -1115,107 +1159,225 @@ async fn main() {
                     }
                 }
                 let nuke = p.g.nr.is_some();
-                let top = if nuke { 190. } else { 150. };
+                let base = if nuke { 190. } else { 150. };
+                let badges = (!p.clocks.is_empty()) as u8 + nuke as u8;
+                let tb = base + 36. + 16. * badges as f32; // below the turn banner and the mode badges
+                let top = tb + if nuke { 26. } else { 0. } + if p.online.is_some() { 34. } else { 0. }; // + the always-reserved targeting bar / online hint + timer bar
                 let side = (w - 40.).min(h - top - 110.).max(200.);
-                let board = Rect::new((w - side) / 2., top, side, side);
+                let side = side - 16.; // the grid's card has 8 px padding all round
+                let board = Rect::new((w - side) / 2., top + 8., side, side);
+                if p.born < 0. { p.born = now; }
                 p.low = st.low_gfx;
                 p.update(now, dt, board, &mut sfx);
                 if let Some(n) = &net { for c in p.cmds.drain(..) { n.send(c); } }
 
                 let n = p.players.len() as f32;
                 let sp = 120f32.min((w - 160.) / n); // fit 8 players on narrow windows
+                let cw = (sp - 8.).clamp(60., 105.);   // web: cards are 64-105 px wide
+                let (cy0, chh) = (22., if nuke { 152. } else { 112. });
+                if card_pop.len() != p.players.len() { card_pop = (0..p.players.len()).map(|i| (p.g.orbs[i].max(0), -10.)).collect(); }
+                let max_orbs = (0..p.players.len()).filter(|&j| !p.g.eliminated[j]).map(|j| p.g.orbs[j]).max().unwrap_or(0);
                 let mut cycle = None; // sandbox colour change, applied after the cards are drawn
                 for i in 0..p.players.len() {
                     let x = w / 2. - n * sp / 2. + sp / 2. + i as f32 * sp;
+                    let (x0, pc) = (x - cw / 2., p.color(i));
                     let dead = p.g.eliminated[i];
-                    let a = if dead { 0.25 } else { 1. };
-                    if i == p.g.current && !p.g.over { draw_circle_lines(x, 54., 28., 2., col(p.color(i), 1.)); }
-                    orb(x, 54., 14., p.color(i), a, &st);
-                    if st.colorblind { draw_icon(p.players[i], x, 54., 7., 0.9 * a); }
-                    let max_orbs = (0..p.players.len()).filter(|&j| !p.g.eliminated[j]).map(|j| p.g.orbs[j]).max().unwrap_or(0);
-                    if !dead && p.g.orbs[i] > 0 && p.g.orbs[i] == max_orbs { // crown on the leader
-                        let (cx0, cy0) = (x + 20., 30.);
-                        draw_rectangle(cx0 - 9., cy0 + 4., 18., 4., col(0xffcc00, 1.));
-                        for k in 0..3 { let tx = cx0 - 9. + k as f32 * 9.; draw_triangle(vec2(tx - 4.5, cy0 + 4.), vec2(tx, cy0 - 6.), vec2(tx + 4.5, cy0 + 4.), col(0xffcc00, 1.)); }
+                    let on_turn = i == p.g.current && !p.g.over && !dead;
+                    let ready = !dead && p.g.nr.as_ref().map_or(false, |nr| nr.meter[i] >= METER_MAX);
+                    let a = if dead { 0.12 } else { 1. };
+                    let tint = |al: f32| if dead { col(0x888888, al) } else { col(pc, al) }; // dead cards go grey
+                    let beat = pulse(now as f32, 1.8, 0.);
+                    if on_turn && !st.low_gfx { glow(x0, cy0, cw, chh, 8., col(pc, 0.30 + 0.35 * beat), 10. + 12. * beat); }
+                    rrect(x0, cy0, cw, chh, 8., col(0x0e0e1e, a));
+                    if on_turn { rrect(x0, cy0, cw, chh, 8., col(pc, 0.12)); }
+                    rrect_lines(x0, cy0, cw, chh, 8., 1.5, if on_turn { col(pc, 1.) } else { col(ui::BORDER, a) });
+                    if ready && !st.low_gfx { let q = pulse(now as f32, 1.2, 0.); rrect_lines(x0 - 6. * q, cy0 - 6. * q, cw + 12. * q, chh + 12. * q, 8. + 6. * q, 2., col(pc, 0.27 * (1. - q))); }
+                    // name (or the Nuclear Reaction character) + AI / Hard AI / You chips
+                    let nm = match &p.g.nr { Some(nr) => CHARS[nr.chars[i] % 8].0.to_string(), None => NAMES[p.players[i]].to_string() }.to_uppercase();
+                    let mut nsz = 11.;
+                    while nsz > 7. && ui::spaced_width(Face::Bold, &nm, nsz, 0.1) > cw - 8. { nsz -= 1.; }
+                    spaced_c(Face::Bold, &nm, x, cy0 + 18., nsz, 0.1, tint(a));
+                    let mut chips: Vec<(&str, u32)> = vec![];
+                    match p.ai[i] { 3 => chips.push(("HARD AI", 0xff3355)), 2 => chips.push(("AI", 0xcc44ff)), _ => {} }
+                    if p.online.as_ref().map_or(false, |o| o.me == i) { chips.push(("YOU", 0x2a7fff)); }
+                    let widths: Vec<f32> = chips.iter().map(|(t, _)| ui::spaced_width(Face::Bold, t, 8., 0.08) + 8.).collect();
+                    let mut cx_ = x - (widths.iter().sum::<f32>() + 3. * chips.len().saturating_sub(1) as f32) / 2.;
+                    for ((t, c), cwid) in chips.iter().zip(&widths) {
+                        rrect(cx_, cy0 + 26., *cwid, 13., 3., col(*c, 0.13 * a));
+                        rrect_lines(cx_, cy0 + 26., *cwid, 13., 3., 1., col(*c, 0.4 * a));
+                        draw_spaced(Face::Bold, t, cx_ + 4., cy0 + 36., 8., 0.08, col(*c, a));
+                        cx_ += cwid + 3.;
                     }
-                    if let Some((gp, gv)) = p.gain { if gp == i && gv > 0 { draw_text(&format!("+{gv}"), x + 22., 52., 20., col(0x7fff7f, 1.)); } }
+                    // orb count with a pop whenever it changes, "+N" gain badge, crown for the leader
+                    let orbs_n = p.g.orbs[i].max(0);
+                    if card_pop[i].0 != orbs_n { card_pop[i] = (orbs_n, now); }
+                    let age = ((now - card_pop[i].1) / 0.38) as f32;
+                    let sc = if age < 1. { 1. + 0.45 * if age < 0.4 { age / 0.4 } else { (1. - age) / 0.6 } } else { 1. };
+                    let ctext = orbs_n.to_string();
+                    text_c(&ctext, x, cy0 + 68., 26. * sc, col(0xffffff, a));
+                    if st.colorblind { draw_icon(p.players[i], x - 30., cy0 + 58., 6., 0.9 * a); }
+                    let gx_ = x + measure_text(&ctext, None, 26, 1.).width / 2. + 4.;
+                    if let Some((gp, gv)) = p.gain { if gp == i && gv > 0 { draw_spaced(Face::Bold, &format!("+{gv}"), gx_, cy0 + 52., 12., 0., col(0x7fff7f, 1.)); } }
                     if let Some((gp, gv, gt)) = p.gain_commit {
-                        let age = ((now - gt) / 0.55) as f32;
-                        if gp == i && age < 1. { draw_text(&format!("+{gv}"), x + 22., 52. - age * 18., 20., col(0x7fff7f, 1. - age)); }
+                        let ga = ((now - gt) / 0.55) as f32;
+                        if gp == i && ga < 1. { draw_spaced(Face::Bold, &format!("+{gv}"), gx_, cy0 + 52. - ga * 14., 12., 0., col(0x7fff7f, 1. - ga)); }
                     }
-                    text_c(&format!("{}", p.g.orbs[i].max(0)), x, 99., 22., col(0xffffff, a));
+                    spaced_c(Face::Mono, "ORBS", x, cy0 + 84., 10., 0.12, col(DIM, a));
+                    if !dead && orbs_n > 0 && orbs_n == max_orbs {
+                        let (cx0, cy1) = (x0 + cw - 6., cy0 - 4.);
+                        draw_rectangle(cx0 - 9., cy1 + 4., 18., 4., col(0xffcc00, 1.));
+                        for k in 0..3 { let tx = cx0 - 9. + k as f32 * 9.; draw_triangle(vec2(tx - 4.5, cy1 + 4.), vec2(tx, cy1 - 6.), vec2(tx + 4.5, cy1 + 4.), col(0xffcc00, 1.)); }
+                    }
                     if let Some(&s) = p.clocks.get(i) {
-                        let c = if s < 10. { col(0xff3355, a) } else if s < 30. { col(0xffcc00, a) } else { col(p.color(i), a) };
-                        text_c(&clock_text(s), x, if nuke { 166. } else { 124. }, 22., c);
+                        let blink = if s < 10. && !dead { 0.55 + 0.45 * pulse(now as f32, 0.8, 0.) } else { 1. };
+                        let c = if s < 10. { col(0xff3355, a * blink) } else if s < 30. { col(0xffcc00, a) } else { tint(a) };
+                        text_c(&clock_text(s), x, cy0 + 104., 18., c);
                     }
                     if let Some(nr) = &p.g.nr {
-                        let bw = (sp * 0.8).min(100.);
-                        draw_rectangle(x - bw / 2., 108., bw, 8., col(0x222238, a));
-                        let frac = nr.meter[i] as f32 / METER_MAX as f32;
-                        draw_rectangle(x - bw / 2., 108., bw * frac, 8., col(p.color(i), a));
-                        let full = nr.meter[i] >= METER_MAX && !dead;
-                        if full { draw_rectangle_lines(x - bw / 2. - 2., 106., bw + 4., 12., 2., Color::new(1., 1., 1., 0.5 + 0.5 * ((now as f32 * 5.).sin() * 0.5 + 0.5))); }
-                        text_c(CHARS[nr.chars[i] % 8].0, x, 134., 15., col(p.color(i), a));
-                        if let Some(ab) = p.g.current_ability(i) { text_c(ab.name(), x, 150., 14., col(if full { 0xffffff } else { 0x8888aa }, a)); }
-                        let mut tags = vec![];
-                        if nr.surge[i] > 0 { tags.push(format!("SURGE {}", nr.surge[i])); }
-                        for (k, t) in tags.iter().enumerate() { text_c(t, x, 168. + k as f32 * 12. + if p.clocks.is_empty() { 0. } else { 14. }, 12., col(0xffcc00, a)); }
+                        let bw = cw - 16.;
+                        rrect(x - bw / 2., cy0 + 112., bw, 6., 3., col(0x222238, a));
+                        let frac = (nr.meter[i] as f32 / METER_MAX as f32).clamp(0., 1.);
+                        if frac > 0.04 { rrect(x - bw / 2., cy0 + 112., bw * frac, 6., 3., tint(a * if ready { 0.5 + 0.5 * pulse(now as f32, 1.2, 0.) } else { 1. })); }
+                        if let Some(ab) = p.g.current_ability(i) { text_c(ab.name(), x, cy0 + 135., 12., if ready { tint(a) } else { col(0x8888aa, a) }); }
+                        if nr.surge[i] > 0 && !dead { text_c(&format!("Surge ×{}", nr.surge[i]), x, cy0 + 148., 12., tint(a)); }
                         // card interaction
                         let (mx, my) = mouse_position();
-                        let over_card = !show_settings && (mx - x).abs() < sp / 2. && my > 22. && my < 156.;
-                        let cyc = p.sandbox && !dead && arrow_btn(x + sp / 2. - 26., 26., 20., false);
+                        let over_card = !show_settings && (mx - x).abs() < cw / 2. && my > cy0 && my < cy0 + chh;
+                        let cyc = p.sandbox && !dead && arrow_btn(x + cw / 2. - 16., cy0 + 10., 16., false);
                         if cyc { cycle = Some(i); }
                         if over_card {
-                            let (cw, chh) = (320f32.min(w - 20.), 74.);
-                            let tx = (x - cw / 2.).clamp(10., w - cw - 10.);
+                            let (tw, th) = (320f32.min(w - 20.), 74.);
+                            let tx = (x - tw / 2.).clamp(10., w - tw - 10.);
                             let ty = top + 6.;
                             let ab = p.g.current_ability(i);
                             // the web only shows the hint for a full meter on a human player, and not mid-targeting
                             if nr.meter[i] >= METER_MAX && p.ai[i] == 0 && p.targeting.is_none() {
-                            draw_rectangle(tx, ty, cw, chh, Color::new(0.04, 0.04, 0.09, 0.96));
-                            draw_rectangle_lines(tx, ty, cw, chh, 2., col(p.color(i), 1.));
+                            draw_rectangle(tx, ty, tw, th, Color::new(0.04, 0.04, 0.09, 0.96));
+                            draw_rectangle_lines(tx, ty, tw, th, 2., col(pc, 1.));
                             if let Some(ab) = ab {
-                                draw_text(&format!("{} - {}", CHARS[nr.chars[i] % 8].0, ab.name()), tx + 10., ty + 20., 20., col(p.color(i), 1.));
-                                for (k, line) in wrap(ab.blurb(), 15, cw - 20.).iter().take(2).enumerate() { draw_text(line, tx + 10., ty + 40. + k as f32 * 16., 15., WHITE); }
-                                draw_text(&format!("Meter {}%", nr.meter[i]), tx + 10., ty + chh - 6., 14., GRAY);
+                                draw_text(&format!("{} - {}", CHARS[nr.chars[i] % 8].0, ab.name()), tx + 10., ty + 20., 20., col(pc, 1.));
+                                for (k, line) in wrap(ab.blurb(), 15, tw - 20.).iter().take(2).enumerate() { draw_text(line, tx + 10., ty + 40. + k as f32 * 16., 15., WHITE); }
+                                draw_text(&format!("Meter {}%", nr.meter[i]), tx + 10., ty + th - 6., 14., GRAY);
                             }
                             }
                             if is_mouse_button_pressed(MouseButton::Left) && !cyc { p.card_click(i, now, &mut sfx); }
                         }
                         if let Some(t) = &p.targeting {
-                            if t.ability.targeting() == Targeting::Player && i != p.g.current && !dead { draw_circle_lines(x, 54., 32., 3., WHITE); }
+                            let q = pulse(now as f32, 1., 0.);
+                            if t.ability.targeting() == Targeting::Player && i != p.g.current && !dead {
+                                rrect_lines(x0 - 2., cy0 - 2., cw + 4., chh + 4., 10., 2., Color::new(1., 1., 1., 0.6));
+                                rrect_lines(x0 - 2. - 6. * q, cy0 - 2. - 6. * q, cw + 4. + 12. * q, chh + 4. + 12. * q, 10. + 6. * q, 2., Color::new(1., 1., 1., 0.27 * (1. - q)));
+                            }
+                            if i == p.g.current { // web .nr-cancelling: red pulsing border, "Cancel Ability" over the card
+                                rrect(x0, cy0, cw, chh, 8., Color::new(20. / 255., 4. / 255., 8. / 255., 0.82));
+                                rrect_lines(x0, cy0, cw, chh, 8., 1.5, col(0xff3355, 0.55 + 0.45 * q));
+                                spaced_c(Face::Bold, "CANCEL", x, cy0 + chh / 2. - 2., 11., 0.08, col(0xff3355, 1.));
+                                spaced_c(Face::Bold, "ABILITY", x, cy0 + chh / 2. + 14., 11., 0.08, col(0xff3355, 1.));
+                            }
                         }
                     }
                 }
                 if let Some(i) = cycle { p.cycle_color(i); }
-                if p.g.combo >= 2 && !p.g.over {
-                    let (sx, sy) = p.shake_off(now, board.w / p.g.cols as f32, st.shake && !st.low_gfx);
-                    text_c(&format!("{}x COMBO", p.g.combo), 90. + sx, 60. + sy, 26., col(p.color(p.g.current), 1.));
-                }
                 p.draw(now, board, &st);
+                // combo (web #combo-side): CHAIN / number / COMBO right of the grid; bumps on change, fades 1 s after the chain
+                if p.g.combo > 0 && !p.g.over {
+                    if combo_vis.0 != p.g.combo { combo_vis.2 = now; }
+                    combo_vis.0 = p.g.combo; combo_vis.1 = p.color(p.g.current); combo_vis.3 = now;
+                }
+                let ca = if p.g.combo > 0 && !p.g.over { 1. } else { (1. - (now - combo_vis.3) as f32).clamp(0., 1.) };
+                if ca > 0. && combo_vis.0 > 0 {
+                    let (sx, sy) = p.shake_off(now, board.w / p.g.cols as f32, st.shake && !st.low_gfx); // shakes with the grid
+                    let room = w - (board.x + board.w + 8.) >= 96.;
+                    let cx = if room { board.x + board.w + 8. + 14. + 34. } else { board.x + board.w - 44. } + sx;
+                    let cyy = board.y + board.h / 2. + sy;
+                    let bage = ((now - combo_vis.2) / 0.3) as f32;
+                    let bs = if bage < 1. { 1. + 0.42 * if bage < 0.45 { bage / 0.45 } else { (1. - bage) / 0.55 } } else { 1. };
+                    let cc = combo_vis.1;
+                    draw_circle(cx, cyy, 34., col(cc, 0.07 * ca));
+                    spaced_c(Face::Mono, "CHAIN", cx, cyy - 34., 10., 0.22, col(DIM, ca));
+                    spaced_c(Face::Black, &combo_vis.0.to_string(), cx, cyy + 14. + 42. * (bs - 1.) * 0.35, 42. * bs, 0., col(cc, ca));
+                    spaced_c(Face::Bold, "COMBO", cx, cyy + 38., 11., 0.18, col(DIM, ca));
+                }
+                // "X left the game" side panel for 3.5 s, left of the grid
+                if let Some((nm, lc, t0)) = &p.left_side {
+                    let age = (now - t0) as f32;
+                    if age < 3.5 {
+                        let fa = if age < 0.3 { age / 0.3 } else if age > 3.2 { (3.5 - age) / 0.3 } else { 1. };
+                        let cx = if board.x >= 96. { board.x - 8. - 14. - 36. } else { board.x + 48. };
+                        let mut sz = 13.;
+                        while sz > 8. && ui::spaced_width(Face::Bold, nm, sz, 0.) > 72. { sz -= 1.; }
+                        let cyy = board.y + board.h / 2.;
+                        spaced_c(Face::Bold, nm, cx, cyy - 6., sz, 0., col(*lc, fa));
+                        spaced_c(Face::Mono, "LEFT THE", cx, cyy + 12., 10., 0.12, col(DIM, fa));
+                        spaced_c(Face::Mono, "GAME", cx, cyy + 25., 10., 0.12, col(DIM, fa));
+                    }
+                }
                 if let Some(o) = &p.online {
                     if !p.g.over {
-                        let secs = (p.deadline - now).max(0.).ceil() as i32;
-                        let cur = p.g.current;
-                        let c = col(p.color(cur), 1.);
-                        if cur == o.me { text_c(&format!("Your turn  -  {secs}s"), w / 2., board.y - 6., 24., c) }
-                        else { text_c(&format!("Waiting for {}...  ({secs}s)", o.names[cur]), w / 2., board.y - 6., 24., c) }
+                        let (cur, left) = (p.g.current, p.deadline - now);
+                        let secs = left.max(0.).ceil() as i32;
+                        let rs = tb + if nuke { 26. } else { 0. }; // region reserved under the badges
+                        let mine = cur == o.me;
+                        let (txt, c) = if mine { (format!("Your turn — {secs}s"), col(0x1fd97a, 1.)) } else { (format!("Waiting for {}… ({secs}s)", NAMES[p.players[cur]]), col(DIM, 1.)) };
+                        let txt = txt.to_uppercase();
+                        let tw = ui::spaced_width(Face::Mono, &txt, 12., 0.16) + if mine { 14. } else { 0. };
+                        let x0 = w / 2. - tw / 2.;
+                        if mine { draw_triangle(vec2(x0, rs + 3.), vec2(x0, rs + 11.), vec2(x0 + 8., rs + 7.), c); }
+                        draw_spaced(Face::Mono, &txt, x0 + if mine { 14. } else { 0. }, rs + 12., 12., 0.16, c);
+                        let (bw, bx, byy) = (320f32.min(w * 0.8), w / 2. - 320f32.min(w * 0.8) / 2., rs + 20.);
+                        rrect(bx, byy, bw, 6., 3., Color::new(1., 1., 1., 0.08));
+                        let frac = (left / TURN_SECS).clamp(0., 1.) as f32;
+                        let urgent = left <= 10.;
+                        let bc = if urgent { col(0xff3355, 0.75 + 0.25 * pulse(now as f32, 0.8, 0.)) } else { col(p.color(cur), 1.) };
+                        if frac > 0.01 { rrect(bx, byy, bw * frac, 6., 3., bc); }
                     }
                     for i in 0..p.players.len() {
                         let sp = 120f32.min((w - 160.) / p.players.len() as f32);
                         let x = w / 2. - p.players.len() as f32 * sp / 2. + sp / 2. + i as f32 * sp;
-                        text_c(&o.names[i], x, 18., 16., col(p.color(i), 1.));
+                        text_c(&o.names[i], x, 15., 12., col(p.color(i), 0.8));
                     }
                     if !p.notice.is_empty() { text_c(&p.notice, w / 2., h - 14., 22., col(0xffcc00, 1.)); }
                 }
 
-                let by = board.y + side + 24.;
-                let mut cancel = false;
-                if let Some(t) = &p.targeting {
-                    text_c(&t.ability.target_hint(t.phase), w / 2., by + 66., 22., WHITE);
-                    cancel = button("Cancel", w / 2. - 60., by + 78., 120., 36., GRAY);
+                // turn banner: "Name (AI) — Turn N" in the player's colour, or "Game Over"
+                {
+                    let cur = p.g.current;
+                    let (s, bc) = if p.g.over { ("GAME OVER".to_string(), WHITE) } else {
+                        let nm = p.online.as_ref().map_or(NAMES[p.players[cur]].to_string(), |o| o.names[cur].clone());
+                        let ai = match p.ai[cur] { 3 => " (Hard AI)", 2 => " (AI)", _ => "" };
+                        (format!("{nm}{ai} — Turn {}", p.g.turn + 1).to_uppercase(), col(p.color(cur), 1.))
+                    };
+                    let tw = ui::spaced_width(Face::Bold, &s, 14., 0.16);
+                    let (bw, bh) = (tw + 40., 30.);
+                    let (bx, byy) = (w / 2. - bw / 2., base + 2.);
+                    if !p.g.over && !st.low_gfx { glow(bx, byy, bw, bh, 15., Color::new(bc.r, bc.g, bc.b, 0.22), 10.); }
+                    rrect_lines(bx, byy, bw, bh, 15., 1.5, Color::new(bc.r, bc.g, bc.b, 0.67));
+                    draw_spaced(Face::Bold, &s, bx + 20., byy + bh / 2. + 5., 14., 0.16, bc);
+                    let mut by2 = byy + bh + 12.;
+                    let mut badge = |icon: u8, s: &str, c: Color| {
+                        let sw = ui::spaced_width(Face::Mono, s, 14., 0.03);
+                        let x0 = w / 2. - (sw + 22.) / 2.;
+                        mode_icon(icon, x0 + 7., by2 - 4., c);
+                        draw_spaced(Face::Mono, s, x0 + 22., by2, 14., 0.03, c);
+                        by2 += 16.;
+                    };
+                    if !p.clocks.is_empty() {
+                        let secs = p.start_clock as u32;
+                        let t = if secs % 60 == 0 { format!("{} min", secs / 60) } else { format!("{}m {}s", secs / 60, secs % 60) };
+                        badge(0, &format!("Timed Mode · {t}/player"), col(0xffcc00, 0.75));
+                    }
+                    if nuke { badge(3, "Nuclear Reaction Mode", col(0xcc44ff, 0.75)); }
                 }
-                if cancel { p.targeting = None; }
+
+                let by = board.y + side + 8. + 24.;
+                if let (true, Some(t)) = (nuke, &p.targeting) { // clicking your own card cancels (the card says so)
+                    let s = t.ability.target_hint(t.phase);
+                    let bw = (measure_text(&s, None, 14, 1.).width + 28.).min(w - 20.);
+                    rrect(w / 2. - bw / 2., tb, bw, 22., 6., Color::new(1., 1., 1., 0.07));
+                    text_c(&s, w / 2., tb + 16., 14., col(DIM, 1.));
+                }
+                if nuke && button("Roster", w / 2. - 55., by + 52., 110., 32., GRAY) { roster.open = true; }
+                if nuke { mode_icon(2, w / 2. - 38., by + 68., col(DIM, 1.)); }
                 if p.online.is_some() {
                     if now < p.toast.1 { text_c(&p.toast.0, w / 2., h - 40., 24., WHITE); }
                     let label = if p.chat_unread > 0 { format!("Chat ({})", p.chat_unread) } else { "Chat".to_string() };
@@ -1253,12 +1415,19 @@ async fn main() {
                 }
                 let mut exit = false;
                 if p.online.is_none() {
-                    if button("Undo", w / 2. - 150., by, 140., 44., GRAY) { p.undo(); }
+                    if button("", w / 2. - 124., by, 44., 44., GRAY) { p.undo(); }
+                    mode_icon(11, w / 2. - 102., by + 22., col(DIM, 1.));
                     let sure = ng_at.map_or(false, |t| now - t < 3.); // second tap within 3 s confirms
-                    if button(if sure { "Confirm?" } else { "New Game" }, w / 2. + 10., by, 140., 44., if sure { col(0xff3355, 1.) } else { GRAY }) {
+                    if button(if sure { "Confirm?" } else { "New Game" }, w / 2. - 70., by, 140., 44., if sure { col(0xff3355, 1.) } else { GRAY }) {
                         if sure { exit = true; } else { ng_at = Some(now); }
                     }
-                } else if !(p.g.over && matches!(p.phase, Phase::Idle)) && button("Leave game", w / 2. - 150., by, 160., 44., GRAY) { exit = true; }
+                    if button("", w / 2. + 80., by, 44., 44., GRAY) { show_settings = true; }
+                    mode_icon(4, w / 2. + 102., by + 22., col(DIM, 1.));
+                } else {
+                    if !(p.g.over && matches!(p.phase, Phase::Idle)) && button("Leave game", w / 2. - 150., by, 160., 44., GRAY) { exit = true; }
+                    if button("", w / 2. + 220., by, 44., 44., GRAY) { show_settings = true; }
+                    mode_icon(4, w / 2. + 242., by + 22., col(DIM, 1.));
+                }
                 if show_settings { p.block = Some(Rect::new(0., 0., w, h)); } else if p.online.is_none() { p.block = None; } // offline has no chat panel to reset it
                 if is_key_pressed(KeyCode::Escape) && !show_settings {
                     if p.g.over && matches!(p.phase, Phase::Idle) { exit = true; } else { leave_ask = !leave_ask; }
@@ -1276,50 +1445,76 @@ async fn main() {
                     next = Some(Screen::Menu);
                 }
 
+                if !p.g.over { p.won_at = -1.; }
                 if p.g.over && matches!(p.phase, Phase::Idle) {
-                    draw_rectangle(0., 0., w, h, Color::new(0., 0., 0., 0.7));
+                    if p.won_at < 0. { p.won_at = now; }
+                    let age = ((now - p.won_at) / 0.38) as f32;
+                    let t = age.clamp(0., 1.);
+                    draw_rectangle(0., 0., w, h, Color::new(8. / 255., 8. / 255., 16. / 255., 0.82 * t)); // dim backdrop (the web also blurs it)
                     let wi = p.g.winner().unwrap_or(0);
                     let c = col(p.color(wi), 1.);
                     let wname = p.online.as_ref().map_or(NAMES[p.players[wi]].to_string(), |o| o.names[wi].clone());
-                    text_c("Winner!", w / 2., h / 2. - 100., 22., GRAY);
-                    text_c(&format!("{wname}{} wins!", if p.ai[wi] != 0 { " (AI)" } else { "" }), w / 2., h / 2. - 50., 64., c);
-                    text_c("All opponents eliminated", w / 2., h / 2. - 14., 22., GRAY);
-                    let (px, py, pw) = (w / 2. - 140., h / 2. + 6., 280.);
-                    draw_rectangle(px, py, pw, 80., col(0x13132a, 1.));
-                    draw_rectangle_lines(px, py, pw, 80., 2., Color::new(c.r, c.g, c.b, 0.45)); // winner-coloured border
-                    let row = |l: &str, v: &str, y: f32, vc: Color| { draw_text(l, px + 14., y, 20., GRAY); draw_text(v, px + pw - 14. - measure_text(v, None, 20, 1.).width, y, 20., vc); };
-                    row("Total Turns", &(p.g.turn + 1).to_string(), py + 26., WHITE);
-                    if p.g.max_combo > 0 {
-                        row("Biggest Chain", &format!("{}x", p.g.max_combo), py + 52., WHITE);
-                        let by_ = p.g.max_combo_by.min(p.players.len() - 1);
-                        let who = p.online.as_ref().map_or(NAMES[p.players[by_]].to_string(), |o| o.names[by_].clone());
-                        let who = format!("by {who}");
-                        draw_text(&who, px + pw - 14. - measure_text(&who, None, 16, 1.).width, py + 72., 16., col(p.color(by_), 1.));
-                    } else { row("Biggest Chain", "—", py + 52., WHITE); }
-                    if p.online.is_none() {
-                        if button("Rematch", w / 2. - 150., h / 2. + 104., 140., 48., c) { next = Some(Screen::Game(Box::new(Play::new(&setup)))); }
-                        if button("Exit", w / 2. + 10., h / 2. + 104., 140., 48., GRAY) { next = Some(Screen::Menu); }
-                    } else {
-                        let can_vote = !p.left_during && p.my_vote.is_none();
-                        let status = if p.left_during { "Rematch unavailable: a player left" }
-                            else if p.my_vote == Some(true) { "Waiting for everyone to accept the rematch..." } else { "" };
-                        if !status.is_empty() { text_c(status, w / 2., h / 2. + 98., 22., if p.left_during { GRAY } else { WHITE }); }
-                        let ly = h / 2. + 112.;
-                        if can_vote {
-                            if button("Rematch", w / 2. - 150., ly, 140., 48., c) { p.vote(true); }
-                            if button("Exit", w / 2. + 10., ly, 140., 48., GRAY) { p.leave = true; }
-                        } else if button("Exit", w / 2. - 70., ly, 140., 48., GRAY) { p.leave = true; }
-                        if p.my_vote == Some(true) {
-                            let votes = net::items(&p.rematch);
-                            for i in 0..p.players.len() {
-                                let v = votes.get(i).and_then(|x| x.as_str()).unwrap_or("...");
-                                let nm = p.online.as_ref().map(|o| o.names[i].clone()).unwrap_or_default();
-                                text_c(&format!("{nm}: {v}"), w / 2., ly + 80. + i as f32 * 24., 20., col(p.color(i), 1.));
+                    let online = p.online.is_some();
+                    let can_vote = !p.left_during && p.my_vote.is_none();
+                    let status = if !online { "" } else if p.left_during { "Rematch unavailable: a player left" }
+                        else if p.my_vote == Some(true) { "Waiting for everyone to accept the rematch..." } else { "" };
+                    let votes_n = if online && p.my_vote == Some(true) { p.players.len() } else { 0 };
+                    let extra = if status.is_empty() { 0. } else { 34. } + votes_n as f32 * 24. + if votes_n > 0 { 8. } else { 0. };
+                    let (cw, chh) = (380f32.min(w - 20.), 356. + extra);
+                    let ct = h / 2. - chh / 2.;
+                    // card pops in: scale .55 -> 1 with a little overshoot (web popin .38 s)
+                    let (c1, u) = (1.70158f32, t - 1.);
+                    let sc = 0.55 + 0.45 * (1. + (c1 + 1.) * u * u * u + c1 * u * u);
+                    let (pw_, ph_) = (cw * sc, chh * sc);
+                    let (ax, ay) = (w / 2. - pw_ / 2., h / 2. - ph_ / 2.);
+                    if !st.low_gfx { glow(ax, ay, pw_, ph_, 18., Color::new(c.r, c.g, c.b, 0.2 * t), 36.); }
+                    rrect(ax, ay, pw_, ph_, 18., col(ui::CARD, t));
+                    rrect_lines(ax, ay, pw_, ph_, 18., 1.5, Color::new(c.r, c.g, c.b, 0.47 * t));
+                    if age >= 1. {
+                        spaced_c(Face::Mono, "WINNER!", w / 2., ct + 52., 12., 0.3, col(DIM, 1.));
+                        let nm = format!("{wname}{} wins!", if p.ai[wi] != 0 { " (AI)" } else { "" });
+                        let mut nsz = 34.;
+                        while nsz > 16. && spaced_width(Face::Bold, &nm, nsz, 0.04) > cw - 60. { nsz -= 2.; }
+                        if !st.low_gfx { for (dx, dy) in [(-2., 0.), (2., 0.), (0., -2.), (0., 2.)] { spaced_c(Face::Bold, &nm, w / 2. + dx, ct + 104. + dy, nsz, 0.04, Color::new(c.r, c.g, c.b, 0.18)); } } // text glow
+                        spaced_c(Face::Bold, &nm, w / 2., ct + 104., nsz, 0.04, c);
+                        spaced_c(Face::Mono, "All opponents eliminated", w / 2., ct + 132., 13., 0.04, col(DIM, 1.));
+                        // summary panel: winner-coloured border, icon rows, "by <player>" under the chain
+                        let (px, py, pw) = (w / 2. - 140., ct + 152., 280.);
+                        rrect_lines(px, py, pw, 96., 10., 1., Color::new(c.r, c.g, c.b, 0.4));
+                        let row = |icon: u8, l: &str, v: &str, y: f32| {
+                            mode_icon(icon, px + 22., y - 4., col(DIM, 1.));
+                            draw_spaced(Face::Mono, l, px + 36., y, 13., 0.04, col(DIM, 1.));
+                            draw_spaced(Face::Bold, v, px + pw - 16. - spaced_width(Face::Bold, v, 18., 0.06), y + 1., 18., 0.06, col(0xe8e8ff, 1.));
+                        };
+                        row(12, "Total Turns", &(p.g.turn + 1).to_string(), py + 32.);
+                        if p.g.max_combo > 0 {
+                            row(13, "Biggest Chain", &format!("{}x", p.g.max_combo), py + 62.);
+                            let bi = p.g.max_combo_by.min(p.players.len() - 1);
+                            let who = format!("by {}", p.online.as_ref().map_or(NAMES[p.players[bi]].to_string(), |o| o.names[bi].clone()));
+                            draw_spaced(Face::Mono, &who, px + pw - 16. - spaced_width(Face::Mono, &who, 13., 0.05), py + 82., 13., 0.05, col(p.color(bi), 1.));
+                        } else { row(13, "Biggest Chain", "—", py + 62.); }
+                        let ly = ct + 268.;
+                        if !online {
+                            if button("Rematch", w / 2. - 150., ly, 140., 48., c) { next = Some(Screen::Game(Box::new(Play::new(&setup)))); }
+                            if button("Exit", w / 2. + 10., ly, 140., 48., GRAY) { next = Some(Screen::Menu); }
+                        } else {
+                            if can_vote {
+                                if button("Rematch", w / 2. - 150., ly, 140., 48., c) { p.vote(true); }
+                                if button("Exit", w / 2. + 10., ly, 140., 48., GRAY) { p.leave = true; }
+                            } else if button("Exit", w / 2. - 70., ly, 140., 48., GRAY) { p.leave = true; }
+                            if !status.is_empty() { text_c(status, w / 2., ly + 74., 18., if p.left_during { GRAY } else { WHITE }); }
+                            if p.my_vote == Some(true) {
+                                let votes = net::items(&p.rematch);
+                                for i in 0..p.players.len() {
+                                    let v = votes.get(i).and_then(|x| x.as_str()).unwrap_or("...");
+                                    let nm = p.online.as_ref().map(|o| o.names[i].clone()).unwrap_or_default();
+                                    text_c(&format!("{nm}: {v}"), w / 2., ly + 104. + i as f32 * 24., 20., col(p.color(i), 1.));
+                                }
                             }
-                        }
-                        if p.leave {
-                            if let Some(n) = &net { n.send(Cmd::Leave { in_game: true, name: st.name.clone() }); }
-                            next = Some(Screen::Menu);
+                            if p.leave {
+                                if let Some(n) = &net { n.send(Cmd::Leave { in_game: true, name: st.name.clone() }); }
+                                next = Some(Screen::Menu);
+                            }
                         }
                     }
                 }
@@ -1344,7 +1539,7 @@ async fn main() {
         }
         if let Some(s) = next {
             if matches!(screen, Screen::Game(_)) && matches!(s, Screen::Menu) { setup = Setup::fresh(); } // Exit goes to a clean setup, like the web's goSetup
-            leave_ask = false; ng_at = None;
+            leave_ask = false; ng_at = None; card_pop.clear(); combo_vis = (0, 0, -10., -10.);
             screen = s;
         }
         ui::block_input(false);

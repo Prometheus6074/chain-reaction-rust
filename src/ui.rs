@@ -8,8 +8,8 @@ pub fn col(hex: u32, a: f32) -> Color {
     Color::new(((hex >> 16) & 255) as f32 / 255., ((hex >> 8) & 255) as f32 / 255., (hex & 255) as f32 / 255., a)
 }
 pub const PURPLE: u32 = 0xcc44ff;
-const CARD: u32 = 0x13132a;
-const BORDER: u32 = 0x1e1e3a;
+pub const CARD: u32 = 0x13132a;
+pub const BORDER: u32 = 0x1e1e3a;
 pub const DIM: u32 = 0x44446a;
 pub const TEXT: u32 = 0xd0d0f0;
 
@@ -114,7 +114,7 @@ fn rrect_grad(x: f32, y: f32, w: f32, h: f32, r: f32, c0: Color, c1: Color) {
     draw_mesh(&Mesh { vertices, indices, texture: None });
 }
 /// box-shadow: 0 0 Npx colour, as a few fading outlines.
-fn glow(x: f32, y: f32, w: f32, h: f32, r: f32, c: Color, reach: f32) {
+pub fn glow(x: f32, y: f32, w: f32, h: f32, r: f32, c: Color, reach: f32) {
     for k in 1..=5 {
         let g = reach * k as f32 / 5.;
         rrect_lines(x - g, y - g, w + 2. * g, h + 2. * g, r + g, 2., Color::new(c.r, c.g, c.b, c.a * 0.5 * (1. - k as f32 / 6.)));
@@ -204,7 +204,7 @@ pub fn blobs(now: f64, w: f32, h: f32) {
     }
 }
 
-/// Small line icons: 0 clock, 1 grid, 2 bolt, 3 globe, 5 note, 6 speaker, 7 monitor, 8 shake, 9 orb, 10 eye; anything else is the gear.
+/// Small line icons: 0 clock, 1 grid, 2 bolt, 3 globe, 5 note, 6 speaker, 7 monitor, 8 shake, 9 orb, 10 eye, 11 undo, 12 activity, 13 star; anything else is the gear.
 pub fn mode_icon(kind: u8, cx: f32, cy: f32, c: Color) {
     let t = 1.5;
     match kind {
@@ -231,6 +231,16 @@ pub fn mode_icon(kind: u8, cx: f32, cy: f32, c: Color) {
             let p = [(-8., 0.), (-4., -4.), (4., -4.), (8., 0.), (4., 4.), (-4., 4.), (-8., 0.)];
             for w in p.windows(2) { draw_line(cx + w[0].0, cy + w[0].1, cx + w[1].0, cy + w[1].1, t, c); }
             draw_circle_lines(cx, cy, 2., t, c);
+        }
+        11 => { // undo: arrow curving back
+            let p = [(6., 5.), (6., -1.), (3., -5.), (-2., -5.), (-6., -1.)];
+            for w in p.windows(2) { draw_line(cx + w[0].0, cy + w[0].1, cx + w[1].0, cy + w[1].1, t, c); }
+            draw_line(cx - 6., cy - 1., cx - 6., cy - 6., t, c); draw_line(cx - 6., cy - 1., cx - 1., cy - 1., t, c);
+        }
+        12 => { let p = [(-8., 0.), (-4., 0.), (-2., 6.), (2., -6.), (4., 0.), (8., 0.)]; for w in p.windows(2) { draw_line(cx + w[0].0, cy + w[0].1, cx + w[1].0, cy + w[1].1, t, c); } }
+        13 => { // star
+            let pt = |i: usize| { let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.; let r = if i % 2 == 0 { 7. } else { 3. }; (cx + r * a.cos(), cy + r * a.sin()) };
+            for i in 0..10 { let (a, b) = (pt(i), pt((i + 1) % 10)); draw_line(a.0, a.1, b.0, b.1, t, c); }
         }
         _ => { // gear
             draw_circle_lines(cx, cy, 2.5, t, c); draw_circle_lines(cx, cy, 6., t, c);

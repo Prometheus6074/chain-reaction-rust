@@ -40,6 +40,7 @@ impl Roster {
     pub fn frame(&mut self, now: f64, w: f32, h: f32) {
         if is_key_pressed(KeyCode::Escape) { if self.demo.is_some() { self.demo = None; } else { self.open = false; return; } }
         let free = self.demo.is_none();
+        let fresh = |s: &Self| free && s.demo.is_some(); // the modal opened by this very click
         let (bg, line, dim) = (col(0x0a0a0c, 1.), Color::new(1., 1., 1., 0.07), Color::new(1., 1., 1., 0.25));
         draw_rectangle(0., 0., w, h, bg);
         let (ncol, pad) = if w >= 1100. { (4, 34.) } else { (2, 20.) };
@@ -128,10 +129,10 @@ impl Roster {
             lx -= 10.; draw_circle(lx, fy - 3., 3., col(c.color, 1.)); lx -= 14.;
         }
 
-        if self.demo.is_some() { self.draw_demo(now, w, h); }
+        if self.demo.is_some() { let just_opened = fresh(self); self.draw_demo(now, w, h, just_opened); }
     }
 
-    fn draw_demo(&mut self, now: f64, w: f32, h: f32) {
+    fn draw_demo(&mut self, now: f64, w: f32, h: f32, just_opened: bool) {
         let o = self.demo.as_ref().unwrap();
         let (c, d): (_, &Demo) = (&ROSTER[o.ci], &DEMOS[o.di]);
         let ability = c.abilities.iter().find(|a| a.id == d.id).unwrap();
@@ -207,7 +208,8 @@ impl Roster {
         let cy = by + bh - 64.;
         let can = !active && (d.after.is_some() || d.banner.is_some());
         let (act, reset) = (button("Activate", bx + 22., cy, (bw - 56.) * 0.6, 44., if can { col(accent, 1.) } else { GRAY }), button("Reset", bx + 22. + (bw - 56.) * 0.6 + 12., cy, (bw - 56.) * 0.4, 44., GRAY));
-        let outside = press() && !hit(bx, by, bw, bh);
+        // the click that opened the modal must not also hit its backdrop, X, Activate or Reset
+        let (outside, close, act, reset) = (!just_opened && press() && !hit(bx, by, bw, bh), close && !just_opened, act && !just_opened, reset && !just_opened);
         let o = self.demo.as_mut().unwrap();
         if act && can { o.t_act = Some(now); }
         if reset { o.t_act = None; }
