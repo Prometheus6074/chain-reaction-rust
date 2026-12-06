@@ -196,3 +196,74 @@ pub fn blobs(now: f64, w: f32, h: f32) {
         for k in 0..10 { let f = 1. - k as f32 / 10.; draw_circle(x, y, rad * f, col(c, 0.16 / 10.)); }
     }
 }
+
+/// Small line icons for the setup rows: 0 clock, 1 grid, 2 bolt, 3 globe.
+pub fn mode_icon(kind: u8, cx: f32, cy: f32, c: Color) {
+    let t = 1.5;
+    match kind {
+        0 => { draw_circle_lines(cx, cy, 6., t, c); draw_line(cx, cy, cx, cy - 3.5, t, c); draw_line(cx, cy, cx + 2.5, cy + 1.5, t, c); }
+        1 => { draw_rectangle_lines(cx - 6., cy - 6., 12., 12., t, c); draw_line(cx - 6., cy, cx + 6., cy, t, c); draw_line(cx, cy - 6., cx, cy + 6., t, c); }
+        2 => {
+            let p = [(13., 2.), (3., 14.), (12., 14.), (11., 22.), (21., 10.), (12., 10.), (13., 2.)].map(|(x, y)| (cx + (x - 12.) * 0.5, cy + (y - 12.) * 0.5));
+            for w in p.windows(2) { draw_line(w[0].0, w[0].1, w[1].0, w[1].1, t, c); }
+        }
+        3 => {
+            draw_circle_lines(cx, cy, 7.5, t, c); draw_line(cx - 7.5, cy, cx + 7.5, cy, t, c);
+            for k in 0..24 { let (a, b) = (k as f32 * TAU / 24., (k + 1) as f32 * TAU / 24.); draw_line(cx + 3. * a.cos(), cy + 7.5 * a.sin(), cx + 3. * b.cos(), cy + 7.5 * b.sin(), t, c); }
+        }
+        _ => { // gear
+            draw_circle_lines(cx, cy, 2.5, t, c); draw_circle_lines(cx, cy, 6., t, c);
+            for k in 0..8 { let a = k as f32 * TAU / 8.; draw_line(cx + 6. * a.cos(), cy + 6. * a.sin(), cx + 8.5 * a.cos(), cy + 8.5 * a.sin(), 2.5, c); }
+        }
+    }
+}
+
+/// Square chevron button for steppers.
+pub fn arrow_btn(x: f32, y: f32, s: f32, left: bool) -> bool {
+    let hv = hot(x, y, s, s);
+    rrect_lines(x, y, s, s, 6., 1.5, if hv { col(0x9933ff, 0.4) } else { col(BORDER, 1.) });
+    let (cx, cy, d) = (x + s / 2., y + s / 2., if left { -1. } else { 1. });
+    draw_triangle(vec2(cx + d * 4., cy), vec2(cx - d * 3., cy - 5.), vec2(cx - d * 3., cy + 5.), col(if hv { TEXT } else { DIM }, 1.));
+    clicked(x, y, s, s)
+}
+
+fn mixc(a: u32, b: u32, t: f32) -> Color { let (a, b) = (col(a, 1.), col(b, 1.)); Color::new(a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t, 1.) }
+
+/// Quiet bordered button with an icon (kind as in `mode_icon`) and an optional label: Roster, settings gear.
+pub fn ghost_icon(kind: u8, label: &str, x: f32, y: f32, w: f32, h: f32) -> bool {
+    let hv = hot(x, y, w, h);
+    let c = col(if hv { TEXT } else { DIM }, 1.);
+    rrect_lines(x, y, w, h, 8., 1.5, col(if hv { DIM } else { BORDER }, 1.));
+    if label.is_empty() { mode_icon(kind, x + w / 2., y + h / 2., c); }
+    else {
+        let tw = spaced_width(Face::Mono, label, 11., 0.1);
+        let x0 = x + (w - tw - 20.) / 2.;
+        mode_icon(kind, x0 + 7., y + h / 2., c);
+        draw_spaced(Face::Mono, label, x0 + 20., y + h / 2. + 4., 11., 0.1, c);
+    }
+    clicked(x, y, w, h)
+}
+
+/// The web's merged start row: [timed | START GAME | sandbox] in one bordered pill. Pass `None` to hide a side segment.
+/// Returns (timed clicked, start clicked, sandbox clicked).
+pub fn start_row(x: f32, y: f32, w: f32, h: f32, timed: Option<&str>, ok: bool, sandbox: bool) -> (bool, bool, bool) {
+    let (tw, sw) = (if timed.is_some() { 100. } else { 0. }, if sandbox { 110. } else { 0. });
+    let mid = w - tw - sw;
+    let seg = |label: &str, sx: f32, sw: f32, accent: u32, k: f32, round_l: bool, round_r: bool, dim: bool| -> bool {
+        let hv = hot(sx, y, sw, h) && !dim;
+        let bg = mixc(CARD, accent, if hv { k + 0.08 } else { k });
+        rrect(sx, y, sw, h, 9., bg);
+        if !round_l { draw_rectangle(sx, y, sw / 2., h, bg); }
+        if !round_r { draw_rectangle(sx + sw / 2., y, sw / 2., h, bg); }
+        let s = label.to_uppercase();
+        let sz = fit(Face::Bold, &s, 14., 0.14, sw - 12.);
+        spaced_c(Face::Bold, &s, sx + sw / 2., y + h / 2. + sz * 0.36, sz, 0.14, col(accent, if dim { 0.3 } else { 1. }));
+        clicked(sx, y, sw, h)
+    };
+    let a = timed.map_or(false, |t| seg(t, x, tw, 0xffcc00, 0.1, true, false, false));
+    let b = seg("Start Game", x + tw, mid, PURPLE, 0.14, timed.is_none(), !sandbox, !ok);
+    let c = sandbox && seg("Sandbox", x + tw + mid, sw, 0x1fd97a, 0.1, false, true, false);
+    rrect_lines(x, y, w, h, 9., 1.5, col(PURPLE, if ok { 0.47 } else { 0.25 }));
+    for sx in [x + tw, x + tw + mid] { if (sx > x && tw > 0. && sx == x + tw) || (sandbox && sx == x + tw + mid) { draw_line(sx, y + 1., sx, y + h - 1., 1., col(PURPLE, 0.35)); } }
+    (a, b && ok, c)
+}

@@ -4,6 +4,8 @@ mod icons;
 mod net;
 mod nr;
 mod online;
+mod roster;
+mod roster_data;
 mod sound;
 mod ui;
 
@@ -14,7 +16,7 @@ use nr::{Ability, Flow, Target, Targeting, CHARS, METER_MAX};
 use online::{deadline_from, load_into, serialize, timers_from, TURN_SECS};
 use serde_json::Value;
 use sound::Sfx;
-use ui::{blobs, button, card, col, draw_text, logo, measure_text, pill, slider, spaced_c, text_c, title, toggle, Face, DIM, TEXT};
+use ui::{arrow_btn, blobs, button, card, col, draw_spaced, draw_text, mode_icon, spaced_width, logo, measure_text, pill, slider, spaced_c, text_c, title, toggle, Face, DIM, TEXT};
 use std::collections::VecDeque;
 use std::sync::mpsc::{channel, Receiver};
 
@@ -143,7 +145,7 @@ impl Intro {
 }
 
 // ---- screens ----
-struct Setup { modes: [u8; 8], order: Vec<usize>, size: usize, timed: u32, nuclear: bool } // timed: 0 off, else seconds per player // modes: 0 off, 1 human, 2 AI, 3 hard AI
+struct Setup { modes: [u8; 8], order: Vec<usize>, rows: usize, cols: usize, custom: bool, timed: u32, nuclear: bool, nr_t: f64 } // timed: 0 off, else seconds per player // modes: 0 off, 1 human, 2 AI, 3 hard AI
 
 #[derive(PartialEq, Clone, Copy)]
 enum After { Move, Ability, TurnStart } // what ends the current chain: a move, an ability, or a start-of-round ignite
@@ -184,6 +186,7 @@ struct Play {
     leave: bool,
     after: After,
     ambient: (u32, f32, f64),          // glow colour, strength, start time
+    sandbox: bool,                     // Nuclear Reaction sandbox: meters pegged full, cards can cycle colour
     gain: Option<(usize, i32)>,        // live "+N" for the mover
     gain_commit: Option<(usize, i32, f64)>,
     orbs_before: i32,
@@ -200,7 +203,7 @@ struct OnlineCtx { me: usize, uid: String, host: bool, names: Vec<String> }
 
 impl Play {
     fn new(s: &Setup) -> Self {
-        let mut g = Game::new(s.size, s.size, s.order.len());
+        let mut g = Game::new(s.rows, s.cols, s.order.len());
         if s.nuclear { g.enable_nr(s.order.clone()); } // character = colour slot
         Play {
             g,
@@ -210,7 +213,7 @@ impl Play {
             online: None, inbox: VecDeque::new(), discs: VecDeque::new(), remote_final: None, mine: false,
             last_move: None, pending_ability: None, cmds: vec![], seq: 0, deadline: 0., notice: String::new(),
             elim_push: false, chat: vec![], chat_open: false, chat_unread: 0, chat_input: String::new(), chat_focus: "",
-            rematch: Value::Null, my_vote: None, vote_deadline: 0., left_during: false, toast: (String::new(), 0.), block: None, start_clock: 0., leave: false, after: After::Move, ambient: (0, 0., -10.), gain: None, gain_commit: None, orbs_before: 0, targeting: None, flashes: vec![], pops: vec![], pings: vec![],
+            rematch: Value::Null, my_vote: None, vote_deadline: 0., left_during: false, toast: (String::new(), 0.), block: None, start_clock: 0., leave: false, after: After::Move, ambient: (0, 0., -10.), sandbox: false, gain: None, gain_commit: None, orbs_before: 0, targeting: None, flashes: vec![], pops: vec![], pings: vec![],
             clocks: if s.timed > 0 { vec![s.timed as f64; s.order.len()] } else { vec![] },
         }
     }
@@ -239,7 +242,7 @@ impl Play {
             last_move: None, pending_ability: None, cmds: vec![], seq: room["state"]["moveSeq"].as_i64().unwrap_or(1),
             deadline: deadline_from(&room["state"], now), notice: String::new(),
             elim_push: false, chat, chat_open: false, chat_unread: 0, chat_input: String::new(), chat_focus: "",
-            rematch: Value::Null, my_vote: None, vote_deadline: 0., left_during: false, toast: (String::new(), 0.), block: None, start_clock, leave: false, after: After::Move, ambient: (0, 0., -10.), gain: None, gain_commit: None, orbs_before: 0, targeting: None, flashes: vec![], pops: vec![], pings: vec![],
+            rematch: Value::Null, my_vote: None, vote_deadline: 0., left_during: false, toast: (String::new(), 0.), block: None, start_clock, leave: false, after: After::Move, ambient: (0, 0., -10.), sandbox: false, gain: None, gain_commit: None, orbs_before: 0, targeting: None, flashes: vec![], pops: vec![], pings: vec![],
         }
     }
     fn color(&self, p: usize) -> u32 { COLORS[self.players[p]] }
@@ -349,6 +352,13 @@ impl Play {
     }
 
     // ---- Nuclear Reaction: abilities ----
+    /// Sandbox: give player `i` the next free colour (and so the next character, ability 1).
+    fn cycle_color(&mut self, i: usize) {
+        let mut n = (self.players[i] + 1) % 8;
+        while self.players.iter().enumerate().any(|(j, &s)| j != i && s == n) { n = (n + 1) % 8; }
+        self.players[i] = n;
+        if let Some(nr) = &mut self.g.nr { nr.chars[i] = n; nr.ability_idx[i] = 0; }
+    }
     fn card_click(&mut self, i: usize, now: f64, sfx: &mut Sfx) {
         if self.g.nr.is_none() || self.g.over || !matches!(self.phase, Phase::Idle) { return; }
         if let Some(t) = &self.targeting {
@@ -415,6 +425,7 @@ impl Play {
     }
 
     fn update(&mut self, now: f64, dt: f64, board: Rect, sfx: &mut Sfx) {
+        if self.sandbox { if let Some(nr) = &mut self.g.nr { for m in nr.meter.iter_mut() { *m = METER_MAX; } } }
         self.flashes.retain(|f| now - f.1 < 0.7);
         self.pops.retain(|f| now - f.1 < 0.4);
         self.pings.retain(|f| now - f.1 < 0.25);
@@ -766,6 +777,13 @@ fn hex_color(s: &str) -> Color { col(u32::from_str_radix(s.trim_start_matches('#
 
 enum Screen { Intro(Box<Intro>), Menu, Game(Box<Play>), Online(Box<OnlineUi>) }
 
+/// Web's NR-toggle text scramble: letters left of progress `p` are final, the rest cycle.
+fn scramble(text: &str, p: f32, now: f64) -> String {
+    const CH: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    let (n, step) = (text.chars().count().max(1), (now / 0.04) as usize);
+    text.chars().enumerate().map(|(i, c)| if p >= 1. || c == ' ' || (i as f32 / n as f32) < p { c } else { CH[(step * 31 + i * 17) % CH.len()] as char }).collect()
+}
+
 fn clock_text(s: f64) -> String { let t = s.ceil() as i32; format!("{}:{:02}", t / 60, t % 60) }
 
 #[macroquad::main(conf)]
@@ -774,10 +792,11 @@ async fn main() {
     let mut st = Settings::load();
     let mut music = Music::new();
     let mut sfx = Sfx::new(music.handle.clone(), st.sfx);
-    let mut setup = Setup { modes: [1, 1, 0, 0, 0, 0, 0, 0], order: vec![0, 1], size: 8, timed: 0, nuclear: false };
+    let mut setup = Setup { modes: [0; 8], order: vec![], rows: 8, cols: 8, custom: false, timed: 0, nuclear: false, nr_t: -10. };
     let mut screen = Screen::Intro(Box::new(Intro::new(get_time(), screen_width(), screen_height())));
     let mut wanted: &'static str;
     let mut show_settings = false;
+    let mut roster = roster::Roster::default();
     let mut net: Option<Net> = None;
 
     loop {
@@ -830,6 +849,13 @@ async fn main() {
             }
         }
 
+        if roster.open {
+            roster.frame(now, w, h);
+            music.play(wanted, now);
+            music.tick(now, st.music);
+            next_frame().await;
+            continue;
+        }
         if show_settings {
             let x = w / 2. - 230.;
             card(x - 30., 160., 520., 440.);
@@ -848,48 +874,121 @@ async fn main() {
             next_frame().await;
             continue;
         }
-        if !matches!(screen, Screen::Intro(_)) && button("Settings", w - 130., 14., 116., 36., GRAY) { show_settings = true; }
+        if !matches!(screen, Screen::Intro(_) | Screen::Menu) && button("Settings", w - 130., 14., 116., 36., GRAY) { show_settings = true; }
 
         match &mut screen {
             Screen::Intro(intro) => { if intro.frame(now, dt, w, h) { next = Some(Screen::Menu); } }
             Screen::Menu => {
-                logo("CHAIN REACTION", w / 2., 110., (w * 0.055).clamp(26., 52.), 1., !st.low_gfx);
-                text_c("Tap a colour: Human, AI, Hard AI, off", w / 2., 160., 24., GRAY);
-                let gap = (w - 80.) / 8.;
+                let oy = ((h - 800.) / 2.).max(0.); // centre the block vertically in tall windows, like the web
+                let (x0, y0, iw) = (w / 2. - 240., 150. + oy, 408.);
+                let ix = x0 + 36.;
+                let dim = col(DIM, 1.);
+                let first = if setup.nuclear { "NUCLEAR" } else { "CHAIN" };
+                let p = ((now - setup.nr_t) / 0.4).clamp(0., 1.) as f32;
+                logo(&format!("{} REACTION", scramble(first, p, now)), w / 2., 90. + oy, (w * 0.055).clamp(26., 52.), 1., !st.low_gfx);
+                spaced_c(Face::Mono, "PASS AND PLAY", w / 2., 122. + oy, 14., 0.2, dim);
+                card(x0, y0, 480., 592.);
+
+                // ball picker: 4x2, off = greyed, on = glow + number / AI / H
+                draw_spaced(Face::Mono, "TAP ONCE FOR PLAYER, TWICE FOR AI", ix, y0 + 44., 11., 0.22, dim);
+                let gw = iw / 4.;
                 for i in 0..8 {
-                    let (cx, cy) = (40. + gap * (i as f32 + 0.5), 250.);
+                    let (bx, by) = (ix + gw * (i % 4) as f32 + gw / 2., y0 + 85. + 90. * (i / 4) as f32);
                     let m = setup.modes[i];
-                    let hot = (mouse_position().0 - cx).hypot(mouse_position().1 - cy) < 32.;
-                    if m > 0 { orb(cx, cy, 24., COLORS[i], 1., &st) } else { draw_circle_lines(cx, cy, 24., 2., col(COLORS[i], 0.4)) }
-                    text_c(["off", "Human", "AI", "Hard AI"][m as usize], cx, cy + 58., 22., if m > 0 { WHITE } else { GRAY });
-                    if hot && is_mouse_button_pressed(MouseButton::Left) {
+                    let hv = (mouse_position().0 - bx).hypot(mouse_position().1 - by) < 30.;
+                    let c = col(COLORS[i], 1.);
+                    if m > 0 {
+                        for k in 1..=4 { draw_circle(bx, by, 28. + k as f32 * 5., col(COLORS[i], 0.05)); }
+                        draw_circle(bx, by, 28., c);
+                        let (t, sz) = match m { 1 => ((setup.order.iter().position(|&x| x == i).unwrap_or(0) + 1).to_string(), 22.), 2 => ("AI".to_string(), 14.), _ => ("H".to_string(), 14.) };
+                        spaced_c(Face::Black, &t, bx, by + sz * 0.35, sz, 0., WHITE);
+                        if m >= 2 {
+                            let bc = col(if m == 2 { 0xcc44ff } else { 0xff3355 }, 1.);
+                            draw_circle(bx + 20., by + 20., 9., col(0x1a1a2e, 1.));
+                            draw_circle_lines(bx + 20., by + 20., 9., 1.5, bc);
+                            spaced_c(Face::Bold, "AI", bx + 20., by + 23.5, 9., 0., bc);
+                        }
+                    } else {
+                        let (k, g) = (if hv { 0.6 } else { 0.35 }, 0.3 * c.r + 0.59 * c.g + 0.11 * c.b);
+                        draw_circle(bx, by, 26., Color::new(g * k, g * k, g * k, 1.));
+                    }
+                    let name = if setup.nuclear { CHARS[i].0 } else { NAMES[i] };
+                    let lp = ((now - setup.nr_t - i as f64 * 0.03) / 0.28).clamp(0., 1.) as f32;
+                    let lc = match m { 1 => col(TEXT, 1.), 2 => col(0xcc44ff, 1.), 3 => col(0xff3355, 1.), _ => dim };
+                    spaced_c(Face::Mono, &scramble(&name.to_uppercase(), lp, now), bx, by + 46., 11., 0.16, lc);
+                    if hv && is_mouse_button_pressed(MouseButton::Left) {
                         let prev = m;
                         setup.modes[i] = (m + 1) % if setup.nuclear { 2 } else { 4 }; // Nuclear Reaction: no AI
                         if prev == 0 { setup.order.push(i) }
                         else if setup.modes[i] == 0 { setup.order.retain(|&x| x != i) }
                     }
                 }
-                text_c("Grid", w / 2., 400., 28., WHITE);
-                for (k, s) in (6..=10).enumerate() {
-                    let bx = w / 2. - 215. + k as f32 * 88.;
-                    if pill(&format!("{s}x{s}"), bx, 420., 80., 44., setup.size == s) { setup.size = s; }
+
+                // grid size: pills, or rows x cols steppers (4-16) with Custom Grid
+                draw_spaced(Face::Mono, "GRID SIZE", ix, y0 + 262., 11., 0.22, dim);
+                let py = y0 + 276.;
+                if !setup.custom {
+                    let pw = (iw - 28.) / 5.;
+                    for (k, s) in (6..=10).enumerate() {
+                        if pill(&format!("{s}x{s}"), ix + k as f32 * (pw + 7.), py, pw, 38., setup.rows == s) { setup.rows = s; setup.cols = s; }
+                    }
+                } else {
+                    let mut x = w / 2. - 136.;
+                    for axis in 0..2 {
+                        let v = if axis == 0 { &mut setup.rows } else { &mut setup.cols };
+                        if arrow_btn(x, py + 4., 30., true) { *v = v.saturating_sub(1).max(4); }
+                        text_c(&v.to_string(), x + 58., py + 27., 24., WHITE);
+                        if arrow_btn(x + 86., py + 4., 30., false) { *v = (*v + 1).min(16); }
+                        x += 116.;
+                        if axis == 0 { text_c("x", x + 20., py + 26., 20., dim); x += 40.; }
+                    }
                 }
-                let t_label = match setup.timed { 0 => "Timed mode: OFF".to_string(), s => format!("Timed mode: {} min each", s / 60) };
-                if pill(&t_label, w / 2. - 160., 490., 320., 44., setup.timed > 0) {
-                    setup.timed = match setup.timed { 0 => 60, 60 => 180, 180 => 300, _ => 0 };
+
+                // mode toggles
+                for (k, label) in ["Timed Mode", "Custom Grid", "Nuclear Reaction"].into_iter().enumerate() {
+                    let ry = y0 + 345. + 32. * k as f32;
+                    let on = [setup.timed > 0, setup.custom, setup.nuclear][k];
+                    mode_icon(k as u8, ix + 18., ry, dim);
+                    draw_text(label, ix + 34., ry + 5., 16., dim);
+                    if toggle(ix + iw - 52., ry - 11., on) {
+                        match k {
+                            0 => setup.timed = if on { 0 } else { 60 },
+                            1 => { setup.custom = !on; setup.rows = 8; setup.cols = 8; }
+                            _ => {
+                                setup.nuclear = !on; setup.nr_t = now;
+                                if !on { for i in 0..8 { if setup.modes[i] >= 2 { setup.modes[i] = 0; setup.order.retain(|&x| x != i); } } }
+                            }
+                        }
+                    }
                 }
-                if button(if setup.nuclear { "Nuclear Reaction: ON" } else { "Nuclear Reaction: OFF" }, w / 2. - 160., 542., 320., 44., if setup.nuclear { col(0xff6633, 1.) } else { GRAY }) {
-                    setup.nuclear = !setup.nuclear;
-                    if setup.nuclear { for m in setup.modes.iter_mut() { *m = (*m).min(1); } }
+
+                // start row: [timed | start | sandbox] merged like the web
+                let (sy, ok) = (y0 + 432., setup.order.len() >= 2);
+                let tl = format!("{} min", setup.timed / 60);
+                let (t, s, sb) = ui::start_row(ix, sy, iw, 50., if setup.timed > 0 { Some(tl.as_str()) } else { None }, ok, setup.nuclear);
+                if t { setup.timed = match setup.timed { 60 => 180, 180 => 300, _ => 60 }; }
+                if s { next = Some(Screen::Game(Box::new(Play::new(&setup)))); }
+                if sb {
+                    // Sandbox: all meters full, per-card colour cycling; defaults to Red + Blue when fewer than 2 are picked
+                    if !ok { setup.modes = [0; 8]; setup.modes[0] = 1; setup.modes[1] = 1; setup.order = vec![0, 1]; }
+                    let mut pl = Play::new(&setup); pl.sandbox = true;
+                    next = Some(Screen::Game(Box::new(pl)));
                 }
-                let ok = setup.order.len() >= 2;
-                if button(if ok { "START" } else { "Pick 2+ players" }, w / 2. - 110., 606., 220., 56., if ok { col(0x1fd97a, 1.) } else { GRAY }) && ok {
-                    next = Some(Screen::Game(Box::new(Play::new(&setup))));
-                }
-                if button("Play Online", w / 2. - 110., 676., 220., 56., col(0x2a7fff, 1.)) {
+
+                // or + online
+                let dy = y0 + 507.;
+                draw_line(ix, dy, w / 2. - 24., dy, 1., col(0x1e1e3a, 1.));
+                draw_line(w / 2. + 24., dy, ix + iw, dy, 1., col(0x1e1e3a, 1.));
+                spaced_c(Face::Mono, "OR", w / 2., dy + 4., 11., 0.16, dim);
+                let oy = y0 + 528.;
+                if button("Online Multiplayer", ix, oy, iw, 46., col(0x2a7fff, 1.)) {
                     if net.is_none() { net = Some(Net::new()); }
                     next = Some(Screen::Online(Box::new(OnlineUi::new(&st.name))));
                 }
+                if ui::ghost_icon(2, "ROSTER", w / 2. - 70., y0 + 604., 100., 40.) { roster.open = true; }
+                if ui::ghost_icon(4, "", w / 2. + 38., y0 + 604., 40., 40.) { show_settings = true; }
+                let tw = spaced_width(Face::Bold, "ONLINE MULTIPLAYER", (46. * 0.34f32).min(20.), 0.14);
+                mode_icon(3, w / 2. - tw / 2. - 18., oy + 23., col(0x2a7fff, 1.));
             }
             Screen::Online(u) => {
                 let n = net.as_ref().unwrap();
@@ -1016,6 +1115,7 @@ async fn main() {
 
                 let n = p.players.len() as f32;
                 let sp = 120f32.min((w - 160.) / n); // fit 8 players on narrow windows
+                let mut cycle = None; // sandbox colour change, applied after the cards are drawn
                 for i in 0..p.players.len() {
                     let x = w / 2. - n * sp / 2. + sp / 2. + i as f32 * sp;
                     let dead = p.g.eliminated[i];
@@ -1057,6 +1157,8 @@ async fn main() {
                         // card interaction
                         let (mx, my) = mouse_position();
                         let over_card = (mx - x).abs() < sp / 2. && my > 22. && my < 156.;
+                        let cyc = p.sandbox && !dead && arrow_btn(x + sp / 2. - 26., 26., 20., false);
+                        if cyc { cycle = Some(i); }
                         if over_card {
                             let (cw, chh) = (320f32.min(w - 20.), 74.);
                             let tx = (x - cw / 2.).clamp(10., w - cw - 10.);
@@ -1069,13 +1171,14 @@ async fn main() {
                                 for (k, line) in wrap(ab.blurb(), 15, cw - 20.).iter().take(2).enumerate() { draw_text(line, tx + 10., ty + 40. + k as f32 * 16., 15., WHITE); }
                                 draw_text(&format!("Meter {}%", nr.meter[i]), tx + 10., ty + chh - 6., 14., GRAY);
                             }
-                            if is_mouse_button_pressed(MouseButton::Left) { p.card_click(i, now, &mut sfx); }
+                            if is_mouse_button_pressed(MouseButton::Left) && !cyc { p.card_click(i, now, &mut sfx); }
                         }
                         if let Some(t) = &p.targeting {
                             if t.ability.targeting() == Targeting::Player && i != p.g.current && !dead { draw_circle_lines(x, 54., 32., 3., WHITE); }
                         }
                     }
                 }
+                if let Some(i) = cycle { p.cycle_color(i); }
                 if p.targeting.is_some() {
                     if is_mouse_button_pressed(MouseButton::Right) || is_key_pressed(KeyCode::Escape) { p.targeting = None; }
                 }
@@ -1304,8 +1407,18 @@ mod tests {
         settle(&mut guest, &mut now, &mut sfx);
     }
 
+    #[test]
+    fn sandbox_cycles_to_a_free_colour_and_scramble_settles() {
+        let mut p = nuke_play(vec![0, 1]);
+        p.cycle_color(0);
+        assert_eq!(p.players, vec![2, 1]); // skips slot 1 (taken)
+        assert_eq!(p.g.nr.as_ref().unwrap().chars[0], 2);
+        assert_eq!(scramble("NUCLEAR", 1., 0.3), "NUCLEAR");
+        assert_eq!(scramble("A B", 0., 0.3).chars().nth(1), Some(' '));
+    }
+
     fn nuke_play(order: Vec<usize>) -> Play {
-        let setup = Setup { modes: [1; 8], order, size: 6, timed: 0, nuclear: true };
+        let setup = Setup { modes: [1; 8], order, rows: 6, cols: 6, custom: false, timed: 0, nuclear: true, nr_t: -10. };
         Play::new(&setup)
     }
 
