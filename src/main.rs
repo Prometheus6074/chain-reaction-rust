@@ -5,14 +5,16 @@ mod net;
 mod nr;
 mod online;
 mod sound;
+mod ui;
 
 use game::{neighbors, Cell, Game};
 use macroquad::prelude::*;
 use net::{Cmd, Evt, Net, PALETTE};
 use nr::{Ability, Flow, Target, Targeting, CHARS, METER_MAX};
-use online::{load_into, serialize, timers_from, TURN_SECS};
+use online::{deadline_from, load_into, serialize, timers_from, TURN_SECS};
 use serde_json::Value;
 use sound::Sfx;
+use ui::{blobs, button, card, col, draw_text, logo, measure_text, pill, slider, spaced_c, text_c, title, toggle, Face, DIM, TEXT};
 use std::collections::VecDeque;
 use std::sync::mpsc::{channel, Receiver};
 
@@ -51,36 +53,12 @@ const BG: u32 = 0x080810;
 // orb offsets for 1, 2, 3 orbs (from the web version, designed for ~56px cells)
 const ORB_POS: [&[(f32, f32)]; 4] = [&[], &[(0., 0.)], &[(-6., -4.), (6., 4.)], &[(-5., -7.), (7., -1.), (-2., 8.)]];
 
-fn col(hex: u32, a: f32) -> Color {
-    Color::new(((hex >> 16) & 255) as f32 / 255., ((hex >> 8) & 255) as f32 / 255., (hex & 255) as f32 / 255., a)
-}
-
 fn conf() -> Conf {
-    Conf { window_title: "Chain Reaction".into(), window_width: 900, window_height: 820, ..Default::default() }
-}
-
-fn text_c(s: &str, x: f32, y: f32, size: f32, c: Color) {
-    let d = measure_text(s, None, size as u16, 1.0);
-    draw_text(s, x - d.width / 2., y, size, c);
-}
-
-fn button(label: &str, x: f32, y: f32, w: f32, h: f32, c: Color) -> bool {
-    let (mx, my) = mouse_position();
-    let hot = mx >= x && mx <= x + w && my >= y && my <= y + h;
-    draw_rectangle(x, y, w, h, if hot { col(0x1c1c30, 1.) } else { col(0x12121f, 1.) });
-    draw_rectangle_lines(x, y, w, h, 2., c);
-    text_c(label, x + w / 2., y + h / 2. + 7., 24., WHITE);
-    hot && is_mouse_button_pressed(MouseButton::Left)
-}
-
-fn slider(label: &str, x: f32, y: f32, w: f32, v: f32) -> f32 {
-    draw_text(label, x, y, 24., WHITE);
-    let (tx, ty) = (x + 200., y - 8.);
-    draw_rectangle(tx, ty - 2., w, 4., col(0x333355, 1.));
-    draw_circle(tx + w * v, ty, 9., WHITE);
-    let (mx, my) = mouse_position();
-    if is_mouse_button_down(MouseButton::Left) && (my - ty).abs() < 16. && mx >= tx - 8. && mx <= tx + w + 8. { return ((mx - tx) / w).clamp(0., 1.); }
-    v
+    Conf {
+        window_title: "Chain Reaction".into(), window_width: 900, window_height: 820,
+        icon: Some(macroquad::miniquad::conf::Icon { small: *include_bytes!("../assets/icon16.rgba"), medium: *include_bytes!("../assets/icon32.rgba"), big: *include_bytes!("../assets/icon64.rgba") }),
+        ..Default::default()
+    }
 }
 
 // ---- audio: looping tracks streamed from disk, 0.6 s crossfade like the web version ----
@@ -138,13 +116,6 @@ impl Intro {
     /// Draws one frame; returns true when it has faded out and the menu should take over.
     fn frame(&mut self, now: f64, dt: f64, w: f32, h: f32) -> bool {
         let el = (now - self.t0) as f32;
-        let blobs: [(u32, f32, f32, f32, f32, f32); 5] = [(0xff3355, 0.15, 0.20, 0.38, 0.00018, 0.), (0x2a7fff, 0.78, 0.65, 0.44, 0.00014, 1.3), (0xcc44ff, 0.50, 0.42, 0.36, 0.00020, 2.6), (0x1fd97a, 0.85, 0.18, 0.30, 0.00016, 0.8), (0xffcc00, 0.10, 0.80, 0.32, 0.00012, 4.1)];
-        for (c, bx, by, r, spd, ph) in blobs {
-            let t = now as f32 * 1000. * spd;
-            let (x, y) = (bx * w + (t + ph).sin() * 0.13 * w, by * h + (t * 0.7 + ph).cos() * 0.11 * h);
-            let rad = r * w.min(h) * (1. + 0.06 * (t * 1.3 + ph).sin());
-            for k in 0..10 { let f = 1. - k as f32 / 10.; draw_circle(x, y, rad * f, col(c, 0.16 / 10.)); }
-        }
         let step = (dt * 60.) as f32;
         for o in &mut self.orbs {
             if now < o.born { continue; }
@@ -157,22 +128,10 @@ impl Intro {
             draw_circle(o.x, o.y, o.r * 1.6, col(o.color, a * 0.22));
             draw_circle(o.x, o.y, o.r, col(o.color, a));
         }
-        // title: red -> purple -> blue across the letters
         let fade_in = (el / 0.8).min(1.);
-        let title = "CHAIN REACTION";
-        let size = (w * 0.07).clamp(28., 64.) * 1.6;
-        let widths: Vec<f32> = title.chars().map(|c| measure_text(&c.to_string(), None, size as u16, 1.).width.max(size * 0.3) + size * 0.12).collect();
-        let total: f32 = widths.iter().sum();
-        let mut x = w / 2. - total / 2.;
-        let n = title.chars().count() as f32;
-        for (i, ch) in title.chars().enumerate() {
-            let k = i as f32 / (n - 1.);
-            let (c0, c1, kk) = if k < 0.5 { ((0xff, 0x33, 0x55), (0xcc, 0x44, 0xff), k * 2.) } else { ((0xcc, 0x44, 0xff), (0x2a, 0x7f, 0xff), (k - 0.5) * 2.) };
-            let mix = |a: i32, b: i32| (a as f32 + (b - a) as f32 * kk) / 255.;
-            draw_text(&ch.to_string(), x, h / 2. + size * 0.3, size, Color::new(mix(c0.0, c1.0), mix(c0.1, c1.1), mix(c0.2, c1.2), fade_in));
-            x += widths[i];
-        }
-        if el > 1.0 { text_c("tap to start", w / 2., h / 2. + size * 0.3 + 44., 24., Color::new(1., 1., 1., 0.4 + 0.35 * (el * 2.).sin())); }
+        let size = (w * 0.07).clamp(28., 64.);
+        ui::logo("CHAIN REACTION", w / 2., h / 2. + size * 0.35, size, fade_in, true);
+        if el > 1.0 { spaced_c(Face::Mono, "TAP TO START", w / 2., h / 2. + size * 0.35 + 52., 16., 0.3, col(DIM, 0.55 + 0.45 * (el * 2.).sin())); }
         if self.leaving.is_none() && el > 0.3 && (is_mouse_button_pressed(MouseButton::Left) || get_last_key_pressed().is_some()) { self.leaving = Some(now); }
         if let Some(t) = self.leaving {
             let k = (((now - t) / 0.4) as f32).min(1.);
@@ -278,7 +237,7 @@ impl Play {
             online: Some(OnlineCtx { me, uid: uid.to_string(), host, names }),
             inbox: VecDeque::new(), discs: VecDeque::new(), remote_final: None, mine: false,
             last_move: None, pending_ability: None, cmds: vec![], seq: room["state"]["moveSeq"].as_i64().unwrap_or(1),
-            deadline: now + TURN_SECS, notice: String::new(),
+            deadline: deadline_from(&room["state"], now), notice: String::new(),
             elim_push: false, chat, chat_open: false, chat_unread: 0, chat_input: String::new(), chat_focus: "",
             rematch: Value::Null, my_vote: None, vote_deadline: 0., left_during: false, toast: (String::new(), 0.), block: None, start_clock, leave: false, after: After::Move, ambient: (0, 0., -10.), gain: None, gain_commit: None, orbs_before: 0, targeting: None, flashes: vec![], pops: vec![], pings: vec![],
         }
@@ -346,6 +305,7 @@ impl Play {
         self.reset_board(now);
         self.seq = self.seq.max(d["moveSeq"].as_i64().unwrap_or(0));
         self.load_state(d);
+        self.deadline = deadline_from(d, now);
     }
 
     fn start_wave(&mut self, now: f64, sfx: &mut Sfx) {
@@ -378,6 +338,7 @@ impl Play {
                 self.phase = Phase::Idle; self.ai_ready_at = now; self.deadline = now + TURN_SECS;
                 if let Some(d) = self.remote_final.take() { // reconcile to the sender's final board, like the web client
                     self.load_state(&d);
+                    self.deadline = deadline_from(&d, now);
                 } else if self.mine {
                     let mv = self.last_move.take();
                     self.push_state(mv);
@@ -473,7 +434,7 @@ impl Play {
                         _ => {
                             let before = self.g.grid.clone();
                             self.load_state(&d);
-                            self.deadline = now + TURN_SECS;
+                            self.deadline = deadline_from(&d, now);
                             if let Some(pi) = d["pendingAbility"]["playerIdx"].as_u64() {
                                 if let Some(a) = nr::Ability::from_id(d["pendingAbility"]["abilId"].as_str().unwrap_or("")) { sfx.ability(a); }
                                 let c = COLORS[self.players[(pi as usize).min(self.players.len() - 1)]];
@@ -497,8 +458,8 @@ impl Play {
                 let pool = if owned.is_empty() { cells.into_iter().filter(|&(r, c)| self.g.at(r, c).owner == -1 && self.g.legal(r, c)).collect() } else { owned };
                 if !pool.is_empty() {
                     let (r, c) = pool[(now * 1000.) as usize % pool.len()];
-                    let nm = self.online.as_ref().map(|o| o.names[o.me].clone()).unwrap_or_default();
-                    self.cmds.push(Cmd::Chat(serde_json::json!({ "system": true, "text": format!("{nm} ran out of time - move was forced.") })));
+                    let nm = NAMES[self.players[me]];
+                    self.cmds.push(Cmd::Chat(serde_json::json!({ "system": true, "text": format!("{nm} ran out of time — move was forced.") })));
                     self.play_move(r, c, now, sfx);
                     return;
                 }
@@ -809,6 +770,7 @@ fn clock_text(s: f64) -> String { let t = s.ceil() as i32; format!("{}:{:02}", t
 
 #[macroquad::main(conf)]
 async fn main() {
+    ui::init();
     let mut st = Settings::load();
     let mut music = Music::new();
     let mut sfx = Sfx::new(music.handle.clone(), st.sfx);
@@ -822,6 +784,7 @@ async fn main() {
         clear_background(col(BG, 1.));
         let (w, h) = (screen_width(), screen_height());
         let (now, dt) = (get_time(), get_frame_time() as f64);
+        if !st.low_gfx { blobs(now, w, h); }
         let mut next: Option<Screen> = None;
         let mut typed: Vec<char> = vec![];
         while let Some(c) = get_char_pressed() { if !c.is_control() { typed.push(c); } }
@@ -869,16 +832,17 @@ async fn main() {
 
         if show_settings {
             let x = w / 2. - 230.;
-            text_c("Settings", w / 2., 120., 48., WHITE);
-            st.music = slider("Music volume", x, 200., 260., st.music);
-            st.sfx = slider("SFX volume", x, 250., 260., st.sfx);
+            card(x - 30., 160., 520., 440.);
+            title("Settings", w / 2., 120., 40.);
+            st.music = slider("Music volume", x, 215., 220., st.music);
+            st.sfx = slider("SFX volume", x, 265., 220., st.sfx);
             sfx.vol = st.sfx;
-            let onoff = |b: bool| if b { "ON" } else { "OFF" };
-            if button(&format!("Low graphics: {}", onoff(st.low_gfx)), x, 290., 460., 44., GRAY) { st.low_gfx = !st.low_gfx; }
-            if button(&format!("Screen shake: {}", onoff(st.shake)), x, 345., 460., 44., GRAY) { st.shake = !st.shake; }
-            if button(&format!("Orb style: {}", ["Glow", "Flat", "Number"][st.skin as usize]), x, 400., 460., 44., GRAY) { st.skin = (st.skin + 1) % 3; }
-            if button(&format!("Colorblind icons: {}", onoff(st.colorblind)), x, 455., 460., 44., GRAY) { st.colorblind = !st.colorblind; }
-            if button("Done", w / 2. - 80., 530., 160., 48., col(0x1fd97a, 1.)) { show_settings = false; st.save(); }
+            let row = |label: &str, y: f32, on: bool| { draw_text(label, x, y + 7., 22., col(TEXT, 1.)); toggle(x + 420., y - 11., on) };
+            if row("Low graphics", 315., st.low_gfx) { st.low_gfx = !st.low_gfx; }
+            if row("Screen shake", 360., st.shake) { st.shake = !st.shake; }
+            if row("Colorblind icons", 405., st.colorblind) { st.colorblind = !st.colorblind; }
+            if button(&format!("Orb style: {}", ["Glow", "Flat", "Number"][st.skin as usize]), x, 440., 460., 44., GRAY) { st.skin = (st.skin + 1) % 3; }
+            if button("Done", w / 2. - 80., 520., 160., 48., col(0x1fd97a, 1.)) { show_settings = false; st.save(); }
             music.play(wanted, now);
             music.tick(now, st.music);
             next_frame().await;
@@ -889,7 +853,7 @@ async fn main() {
         match &mut screen {
             Screen::Intro(intro) => { if intro.frame(now, dt, w, h) { next = Some(Screen::Menu); } }
             Screen::Menu => {
-                text_c("CHAIN REACTION", w / 2., 110., 64., WHITE);
+                logo("CHAIN REACTION", w / 2., 110., (w * 0.055).clamp(26., 52.), 1., !st.low_gfx);
                 text_c("Tap a colour: Human, AI, Hard AI, off", w / 2., 160., 24., GRAY);
                 let gap = (w - 80.) / 8.;
                 for i in 0..8 {
@@ -900,7 +864,7 @@ async fn main() {
                     text_c(["off", "Human", "AI", "Hard AI"][m as usize], cx, cy + 58., 22., if m > 0 { WHITE } else { GRAY });
                     if hot && is_mouse_button_pressed(MouseButton::Left) {
                         let prev = m;
-                        setup.modes[i] = (m + 1) % 4;
+                        setup.modes[i] = (m + 1) % if setup.nuclear { 2 } else { 4 }; // Nuclear Reaction: no AI
                         if prev == 0 { setup.order.push(i) }
                         else if setup.modes[i] == 0 { setup.order.retain(|&x| x != i) }
                     }
@@ -908,13 +872,16 @@ async fn main() {
                 text_c("Grid", w / 2., 400., 28., WHITE);
                 for (k, s) in (6..=10).enumerate() {
                     let bx = w / 2. - 215. + k as f32 * 88.;
-                    if button(&format!("{s}x{s}"), bx, 420., 80., 44., if setup.size == s { WHITE } else { GRAY }) { setup.size = s; }
+                    if pill(&format!("{s}x{s}"), bx, 420., 80., 44., setup.size == s) { setup.size = s; }
                 }
                 let t_label = match setup.timed { 0 => "Timed mode: OFF".to_string(), s => format!("Timed mode: {} min each", s / 60) };
-                if button(&t_label, w / 2. - 160., 490., 320., 44., if setup.timed > 0 { WHITE } else { GRAY }) {
+                if pill(&t_label, w / 2. - 160., 490., 320., 44., setup.timed > 0) {
                     setup.timed = match setup.timed { 0 => 60, 60 => 180, 180 => 300, _ => 0 };
                 }
-                if button(if setup.nuclear { "Nuclear Reaction: ON" } else { "Nuclear Reaction: OFF" }, w / 2. - 160., 542., 320., 44., if setup.nuclear { col(0xff6633, 1.) } else { GRAY }) { setup.nuclear = !setup.nuclear; }
+                if button(if setup.nuclear { "Nuclear Reaction: ON" } else { "Nuclear Reaction: OFF" }, w / 2. - 160., 542., 320., 44., if setup.nuclear { col(0xff6633, 1.) } else { GRAY }) {
+                    setup.nuclear = !setup.nuclear;
+                    if setup.nuclear { for m in setup.modes.iter_mut() { *m = (*m).min(1); } }
+                }
                 let ok = setup.order.len() >= 2;
                 if button(if ok { "START" } else { "Pick 2+ players" }, w / 2. - 110., 606., 220., 56., if ok { col(0x1fd97a, 1.) } else { GRAY }) && ok {
                     next = Some(Screen::Game(Box::new(Play::new(&setup))));
@@ -926,7 +893,7 @@ async fn main() {
             }
             Screen::Online(u) => {
                 let n = net.as_ref().unwrap();
-                text_c("ONLINE", w / 2., 100., 56., WHITE);
+                title("Online", w / 2., 100., 44.);
                 let cx = w / 2.;
                 let lines_y = 140.;
                 if !u.status.is_empty() { text_c(&u.status, cx, lines_y, 24., col(0xffcc00, 1.)); }
@@ -953,14 +920,14 @@ async fn main() {
                     Stage::Create => {
                         text_c("Grid", cx, 220., 26., WHITE);
                         for (k, s) in (6..=10).enumerate() {
-                            if button(&format!("{s}x{s}"), cx - 215. + k as f32 * 88., 235., 80., 40., if u.size == s { WHITE } else { GRAY }) { u.size = s; }
+                            if pill(&format!("{s}x{s}"), cx - 215. + k as f32 * 88., 235., 80., 40., u.size == s) { u.size = s; }
                         }
                         text_c("Players", cx, 320., 26., WHITE);
                         for k in 0..7 {
-                            if button(&format!("{}", k + 2), cx - 224. + k as f32 * 64., 335., 56., 40., if u.players == k + 2 { WHITE } else { GRAY }) { u.players = k + 2; }
+                            if pill(&format!("{}", k + 2), cx - 224. + k as f32 * 64., 335., 56., 40., u.players == k + 2) { u.players = k + 2; }
                         }
                         let t_label = match u.timed { 0 => "Timed mode: OFF".to_string(), s => format!("Timed mode: {} min each", s / 60) };
-                        if button(&t_label, cx - 160., 392., 320., 40., if u.timed > 0 { WHITE } else { GRAY }) {
+                        if pill(&t_label, cx - 160., 392., 320., 40., u.timed > 0) {
                             u.timed = match u.timed { 0 => 60, 60 => 180, 180 => 300, _ => 0 };
                         }
                         if button(if u.nuclear { "Nuclear Reaction: ON" } else { "Nuclear Reaction: OFF" }, cx - 160., 440., 320., 40., if u.nuclear { col(0xff6633, 1.) } else { GRAY }) { u.nuclear = !u.nuclear; }
@@ -1238,7 +1205,7 @@ async fn main() {
             if let Some(n) = &net { for c in p.cmds.drain(..) { n.send(c); } }
         }
         if let Some(s) = next { screen = s; }
-        music.play(wanted, now);
+        if !matches!(&screen, Screen::Intro(i) if i.leaving.is_none()) { music.play(wanted, now); } // music starts on the first tap
         music.tick(now, st.music);
         next_frame().await;
     }

@@ -1175,6 +1175,24 @@ mod tests {
     }
 
     #[test]
+    fn eliminate_clears_marks_keeps_ignite_and_hands_over_the_meter() {
+        let mut g = game(&[0, 1, 2]);
+        put(&mut g, 0, 0, 0, 1); put(&mut g, 1, 1, 1, 2); put(&mut g, 5, 5, 2, 1);
+        {
+            let nr = g.nr.as_mut().unwrap();
+            let c = &mut nr.cells[9];
+            c.frozen = 2; c.cryo = true; c.frozen_by = 0; c.infect = 0; c.backdraft = 1; c.ignite = 1; c.ignite_owner = 0;
+            nr.meter[1] = 40;
+        }
+        g.eliminate(1);
+        let nr = g.nr.as_ref().unwrap();
+        let c = nr.cells[9];
+        assert_eq!((c.frozen, c.infect, c.backdraft, c.cryo), (0, -1, -1, false));
+        assert_eq!((c.ignite, c.ignite_owner), (1, 0));
+        assert_eq!((nr.meter[1], nr.meter[0] + nr.meter[2]), (0, 40));
+    }
+
+    #[test]
     fn frozen_cells_are_not_legal_targets_for_abilities() {
         let mut g = game(&[5, 0]);
         put(&mut g, 4, 4, 1, 2);

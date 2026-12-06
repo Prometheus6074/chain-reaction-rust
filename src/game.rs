@@ -173,9 +173,17 @@ impl Game {
     /// Remove a player (timed mode): wipe their orbs, hand over the turn, maybe end the game.
     pub fn eliminate(&mut self, p: usize) {
         if self.over || self.eliminated[p] { return; }
-        for c in self.grid.iter_mut().filter(|c| c.owner == p as i8) { *c = Cell { owner: -1, count: 0 }; }
+        for i in 0..self.grid.len() {
+            if self.grid[i].owner != p as i8 { continue; }
+            self.grid[i] = Cell { owner: -1, count: 0 };
+            if let Some(nr) = self.nr.as_mut() { // wipe freeze/infect/ember marks, keep the ignite countdown
+                let c = nr.cells[i];
+                nr.cells[i] = crate::nr::NrCell { ignite: c.ignite, ignite_owner: c.ignite_owner, ..Default::default() };
+            }
+        }
         self.orbs[p] = 0;
         self.eliminated[p] = true;
+        self.nr_distribute_meter(p);
         self.has_moved[p] = true;
         self.pending.clear();
         if self.eliminated.iter().filter(|e| !**e).count() == 1 { self.over = true; return; }

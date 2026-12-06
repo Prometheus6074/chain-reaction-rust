@@ -1,0 +1,198 @@
+//! Fonts and the shared widgets (card, buttons, pill, toggle, slider, gradient logo, background blobs)
+//! in the web version's look. Colours are the web's CSS variables.
+use macroquad::prelude::*;
+use std::cell::OnceCell;
+use std::f32::consts::{PI, TAU};
+
+pub fn col(hex: u32, a: f32) -> Color {
+    Color::new(((hex >> 16) & 255) as f32 / 255., ((hex >> 8) & 255) as f32 / 255., (hex & 255) as f32 / 255., a)
+}
+pub const PURPLE: u32 = 0xcc44ff;
+const CARD: u32 = 0x13132a;
+const BORDER: u32 = 0x1e1e3a;
+pub const DIM: u32 = 0x44446a;
+pub const TEXT: u32 = 0xd0d0f0;
+
+// ---- fonts: Share Tech Mono for body text, Orbitron for titles and buttons ----
+struct Fonts { mono: Font, bold: Font, black: Font }
+thread_local! { static FONTS: OnceCell<Fonts> = const { OnceCell::new() }; }
+
+#[derive(Clone, Copy)]
+pub enum Face { Mono, Bold, Black }
+
+/// Call once after the window exists.
+pub fn init() {
+    let load = |b: &[u8]| load_ttf_font_from_bytes(b).expect("embedded font");
+    FONTS.with(|f| { let _ = f.set(Fonts {
+        mono: load(include_bytes!("../assets/fonts/ShareTechMono-Regular.ttf")),
+        bold: load(include_bytes!("../assets/fonts/Orbitron-Bold.ttf")),
+        black: load(include_bytes!("../assets/fonts/Orbitron-Black.ttf")),
+    }); });
+}
+fn with_font<R>(face: Face, f: impl FnOnce(Option<&Font>) -> R) -> R {
+    FONTS.with(|c| f(c.get().map(|x| match face { Face::Mono => &x.mono, Face::Bold => &x.bold, Face::Black => &x.black })))
+}
+pub fn draw_face(face: Face, text: &str, x: f32, y: f32, size: f32, color: Color) {
+    with_font(face, |font| { macroquad::text::draw_text_ex(text, x, y, TextParams { font, font_size: size as u16, color, ..Default::default() }); });
+}
+pub fn measure_face(face: Face, text: &str, size: f32) -> TextDimensions {
+    with_font(face, |font| macroquad::text::measure_text(text, font, size as u16, 1.0))
+}
+// Same signatures as macroquad's, so existing call sites pick up the mono font by importing these instead.
+pub fn draw_text(text: &str, x: f32, y: f32, size: f32, color: Color) { draw_face(Face::Mono, text, x, y, size, color) }
+pub fn measure_text(text: &str, _font: Option<&Font>, size: u16, _scale: f32) -> TextDimensions { measure_face(Face::Mono, text, size as f32) }
+pub fn text_c(s: &str, x: f32, y: f32, size: f32, c: Color) { draw_text(s, x - measure_text(s, None, size as u16, 1.).width / 2., y, size, c) }
+
+fn advance(face: Face, c: char, size: f32, em: f32) -> f32 { measure_face(face, &c.to_string(), size).width.max(size * 0.3) + size * em }
+/// Width of letter-spaced text (no trailing gap).
+pub fn spaced_width(face: Face, s: &str, size: f32, em: f32) -> f32 { s.chars().map(|c| advance(face, c, size, em)).sum::<f32>() - size * em }
+pub fn draw_spaced(face: Face, s: &str, x: f32, y: f32, size: f32, em: f32, color: Color) {
+    let mut x = x;
+    for c in s.chars() { draw_face(face, &c.to_string(), x, y, size, color); x += advance(face, c, size, em); }
+}
+pub fn spaced_c(face: Face, s: &str, cx: f32, y: f32, size: f32, em: f32, color: Color) {
+    draw_spaced(face, s, cx - spaced_width(face, s, size, em) / 2., y, size, em, color)
+}
+/// Largest size <= `size` whose spaced text fits `maxw`.
+fn fit(face: Face, s: &str, mut size: f32, em: f32, maxw: f32) -> f32 {
+    while size > 8. && spaced_width(face, s, size, em) > maxw { size -= 1.; }
+    size
+}
+/// Screen title in Orbitron.
+pub fn title(s: &str, cx: f32, y: f32, size: f32) { spaced_c(Face::Bold, &s.to_uppercase(), cx, y, size, 0.12, col(TEXT, 1.)) }
+
+/// The web's logo: Orbitron Black, red -> purple -> blue across the letters, soft purple glow.
+pub fn logo(text: &str, cx: f32, baseline: f32, size: f32, alpha: f32, glow: bool) {
+    let ws: Vec<f32> = text.chars().map(|c| advance(Face::Black, c, size, 0.12)).collect();
+    let x0 = cx - (ws.iter().sum::<f32>() - size * 0.12) / 2.;
+    if glow {
+        for (rad, a) in [(size * 0.16, 0.035), (size * 0.08, 0.05)] {
+            for k in 0..8 {
+                let (dx, dy) = ((k as f32 * TAU / 8.).cos() * rad, (k as f32 * TAU / 8.).sin() * rad);
+                let mut x = x0;
+                for (i, c) in text.chars().enumerate() { draw_face(Face::Black, &c.to_string(), x + dx, baseline + dy, size, col(0x9933ff, a * alpha)); x += ws[i]; }
+            }
+        }
+    }
+    let n = (text.chars().count() as f32 - 1.).max(1.);
+    let mut x = x0;
+    for (i, c) in text.chars().enumerate() {
+        let k = i as f32 / n;
+        let (a, b, t) = if k < 0.5 { ((0xff, 0x33, 0x55), (0xcc, 0x44, 0xff), k * 2.) } else { ((0xcc, 0x44, 0xff), (0x2a, 0x7f, 0xff), (k - 0.5) * 2.) };
+        let mix = |p: i32, q: i32| (p as f32 + (q - p) as f32 * t) / 255.;
+        draw_face(Face::Black, &c.to_string(), x, baseline, size, Color::new(mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2), alpha));
+        x += ws[i];
+    }
+}
+
+// ---- rounded rectangles (convex, so a triangle fan from the centre has no overlap) ----
+fn rr_points(x: f32, y: f32, w: f32, h: f32, r: f32) -> Vec<Vec2> {
+    let r = r.min(w / 2.).min(h / 2.);
+    let mut p = Vec::with_capacity(28);
+    for (cx, cy, a0) in [(x + w - r, y + r, -PI / 2.), (x + w - r, y + h - r, 0.), (x + r, y + h - r, PI / 2.), (x + r, y + r, PI)] {
+        for k in 0..=6 { let a = a0 + k as f32 / 6. * PI / 2.; p.push(vec2(cx + r * a.cos(), cy + r * a.sin())); }
+    }
+    p
+}
+pub fn rrect(x: f32, y: f32, w: f32, h: f32, r: f32, c: Color) {
+    let (p, m) = (rr_points(x, y, w, h, r), vec2(x + w / 2., y + h / 2.));
+    for i in 0..p.len() { draw_triangle(m, p[i], p[(i + 1) % p.len()], c); }
+}
+pub fn rrect_lines(x: f32, y: f32, w: f32, h: f32, r: f32, th: f32, c: Color) {
+    let p = rr_points(x, y, w, h, r);
+    for i in 0..p.len() { let q = p[(i + 1) % p.len()]; draw_line(p[i].x, p[i].y, q.x, q.y, th, c); }
+}
+/// Diagonal (135deg) gradient fill from `c0` to `c1`.
+fn rrect_grad(x: f32, y: f32, w: f32, h: f32, r: f32, c0: Color, c1: Color) {
+    let at = |p: Vec2| { let t = ((p.x - x) + (p.y - y)) / (w + h); Color::new(c0.r + (c1.r - c0.r) * t, c0.g + (c1.g - c0.g) * t, c0.b + (c1.b - c0.b) * t, c0.a + (c1.a - c0.a) * t) };
+    let pts = rr_points(x, y, w, h, r);
+    let m = vec2(x + w / 2., y + h / 2.);
+    let mut vertices = vec![Vertex::new(m.x, m.y, 0., 0., 0., at(m))];
+    vertices.extend(pts.iter().map(|&p| Vertex::new(p.x, p.y, 0., 0., 0., at(p))));
+    let n = pts.len() as u16;
+    let indices = (0..n).flat_map(|i| [0, 1 + i, 1 + (i + 1) % n]).collect();
+    draw_mesh(&Mesh { vertices, indices, texture: None });
+}
+/// box-shadow: 0 0 Npx colour, as a few fading outlines.
+fn glow(x: f32, y: f32, w: f32, h: f32, r: f32, c: Color, reach: f32) {
+    for k in 1..=5 {
+        let g = reach * k as f32 / 5.;
+        rrect_lines(x - g, y - g, w + 2. * g, h + 2. * g, r + g, 2., Color::new(c.r, c.g, c.b, c.a * 0.5 * (1. - k as f32 / 6.)));
+    }
+}
+fn hot(x: f32, y: f32, w: f32, h: f32) -> bool { let (mx, my) = mouse_position(); mx >= x && mx <= x + w && my >= y && my <= y + h }
+fn clicked(x: f32, y: f32, w: f32, h: f32) -> bool { hot(x, y, w, h) && is_mouse_button_pressed(MouseButton::Left) }
+
+// ---- widgets ----
+/// Panel like the web's .setup-box / settings card.
+pub fn card(x: f32, y: f32, w: f32, h: f32) {
+    rrect(x, y, w, h, 14., col(CARD, 1.));
+    rrect_lines(x, y, w, h, 14., 1.5, col(BORDER, 1.));
+}
+
+/// GRAY = quiet ghost button; WHITE = the purple primary (web .start-btn); any other colour = primary in that colour.
+pub fn button(label: &str, x: f32, y: f32, w: f32, h: f32, c: Color) -> bool {
+    let hv = hot(x, y, w, h);
+    if c == GRAY {
+        rrect_lines(x, y, w, h, 7., 1.5, col(if hv { DIM } else { BORDER }, 1.));
+        let s = label.to_uppercase();
+        let sz = fit(Face::Mono, &s, (h * 0.42).min(24.), 0.08, w - 16.);
+        spaced_c(Face::Mono, &s, x + w / 2., y + h / 2. + sz * 0.33, sz, 0.08, col(if hv { TEXT } else { DIM }, 1.));
+    } else {
+        let (a, b, accent) = if c == WHITE { (col(0xff3355, 1.), col(PURPLE, 1.), col(PURPLE, 1.)) } else { (c, c, c) };
+        let al = if hv { 0.2 } else { 0.133 };
+        rrect_grad(x, y, w, h, 9., Color::new(a.r, a.g, a.b, al), Color::new(b.r, b.g, b.b, al));
+        if hv { glow(x, y, w, h, 9., Color::new(accent.r, accent.g, accent.b, 0.27), 12.); }
+        rrect_lines(x, y, w, h, 9., 1.5, Color::new(accent.r, accent.g, accent.b, if hv { 1. } else { 0.47 }));
+        let s = label.to_uppercase();
+        let sz = fit(Face::Bold, &s, (h * 0.34).min(20.), 0.14, w - 20.);
+        spaced_c(Face::Bold, &s, x + w / 2., y + h / 2. + sz * 0.36, sz, 0.14, accent);
+    }
+    clicked(x, y, w, h)
+}
+
+/// Option chip (web .pill): grid size, player count, timed length.
+pub fn pill(label: &str, x: f32, y: f32, w: f32, h: f32, active: bool) -> bool {
+    let hv = hot(x, y, w, h);
+    if active { rrect(x, y, w, h, 7., col(0x9933ff, 0.133)); glow(x, y, w, h, 7., col(PURPLE, 0.27), 8.); }
+    else if hv { rrect(x, y, w, h, 7., col(0x9933ff, 0.05)); }
+    rrect_lines(x, y, w, h, 7., 1.5, if active { col(PURPLE, 1.) } else if hv { col(0x9933ff, 0.4) } else { col(BORDER, 1.) });
+    let sz = fit(Face::Mono, label, (h * 0.5).min(24.), 0., w - 8.);
+    let tc = if active { col(PURPLE, 1.) } else if hv { col(TEXT, 1.) } else { col(DIM, 1.) };
+    text_c(label, x + w / 2., y + h / 2. + sz * 0.3, sz, tc);
+    clicked(x, y, w, h)
+}
+
+/// 40x22 switch; returns true when clicked (the caller flips its own flag).
+pub fn toggle(x: f32, y: f32, on: bool) -> bool {
+    let (w, h) = (40., 22.);
+    rrect(x, y, w, h, 11., if on { col(PURPLE, 0.3) } else { Color::new(1., 1., 1., 0.1) });
+    rrect_lines(x, y, w, h, 11., 1.5, if on { col(PURPLE, 0.53) } else { col(BORDER, 1.) });
+    draw_circle(x + 10. + if on { 18. } else { 0. }, y + h / 2., 7., if on { col(PURPLE, 1.) } else { col(DIM, 1.) });
+    clicked(x, y, w, h)
+}
+
+/// Labelled slider 0..1 with a 0-100 readout.
+pub fn slider(label: &str, x: f32, y: f32, w: f32, v: f32) -> f32 {
+    draw_text(label, x, y, 24., col(TEXT, 1.));
+    let (tx, ty) = (x + 200., y - 8.);
+    rrect(tx, ty - 1.5, w, 3., 1.5, col(BORDER, 1.));
+    rrect(tx, ty - 1.5, (w * v).max(3.), 3., 1.5, col(PURPLE, 0.6));
+    draw_circle(tx + w * v, ty, 12., col(PURPLE, 0.12));
+    draw_circle(tx + w * v, ty, 7., col(PURPLE, 1.));
+    draw_text(&format!("{}", (v * 100.).round() as i32), tx + w + 16., ty + 5., 18., col(DIM, 1.));
+    let (mx, my) = mouse_position();
+    if is_mouse_button_down(MouseButton::Left) && (my - ty).abs() < 16. && mx >= tx - 8. && mx <= tx + w + 8. { return ((mx - tx) / w).clamp(0., 1.); }
+    v
+}
+
+/// The web's ambient background: five slow colour blobs (a stack of faint circles stands in for the blur).
+pub fn blobs(now: f64, w: f32, h: f32) {
+    let blobs: [(u32, f32, f32, f32, f32, f32); 5] = [(0xff3355, 0.15, 0.20, 0.38, 0.00018, 0.), (0x2a7fff, 0.78, 0.65, 0.44, 0.00014, 1.3), (0xcc44ff, 0.50, 0.42, 0.36, 0.00020, 2.6), (0x1fd97a, 0.85, 0.18, 0.30, 0.00016, 0.8), (0xffcc00, 0.10, 0.80, 0.32, 0.00012, 4.1)];
+    for (c, bx, by, r, spd, ph) in blobs {
+        let t = now as f32 * 1000. * spd;
+        let (x, y) = (bx * w + (t + ph).sin() * 0.13 * w, by * h + (t * 0.7 + ph).cos() * 0.11 * h);
+        let rad = r * w.min(h) * (1. + 0.06 * (t * 1.3 + ph).sin());
+        for k in 0..10 { let f = 1. - k as f32 / 10.; draw_circle(x, y, rad * f, col(c, 0.16 / 10.)); }
+    }
+}

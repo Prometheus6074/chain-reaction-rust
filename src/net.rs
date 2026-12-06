@@ -3,7 +3,8 @@
 use serde_json::{json, Value};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::io::{BufRead, BufReader};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -74,9 +75,10 @@ fn set_path(node: &mut Value, path: &[&str], v: Value) {
     }
 }
 
-/// Streams one node over Server-Sent Events, so no intermediate value is ever missed
-/// (the rematch votes are deleted by the web clients a moment after the last "yes").
-fn stream_rematch(url: String, tx: Sender<Evt>, stop: Arc<AtomicBool>) {
+/// Streams one node over Server-Sent Events and calls `on_tree` with its rebuilt value after every event,
+/// so no intermediate value is ever missed (the rematch votes are deleted by the web clients a moment
+/// after the last "yes"). Reconnects on errors; every reconnect replays the full node first.
+fn stream_node(url: String, stop: Arc<AtomicBool>, mut on_tree: impl FnMut(&Value)) {
     let agent = ureq::AgentBuilder::new()
         .tls_connector(Arc::new(native_tls::TlsConnector::new().expect("tls")))
         .timeout_connect(Duration::from_secs(10)).timeout_read(Duration::from_secs(90)).build();
@@ -93,7 +95,7 @@ fn stream_rematch(url: String, tx: Sender<Evt>, stop: Arc<AtomicBool>) {
                         "put" | "patch" => {
                             if let Ok(ev) = serde_json::from_str::<Value>(d.trim()) {
                                 apply_event(&mut tree, &event, &ev);
-                                let _ = tx.send(Evt::Rematch(tree.clone()));
+                                on_tree(&tree);
                             }
                         }
                         "cancel" | "auth_revoked" => break,
@@ -104,6 +106,10 @@ fn stream_rematch(url: String, tx: Sender<Evt>, stop: Arc<AtomicBool>) {
         }
         for _ in 0..10 { if stop.load(Ordering::Relaxed) { return; } std::thread::sleep(Duration::from_millis(100)); }
     }
+}
+
+fn spawn_stream(url: String, stop: Arc<AtomicBool>, f: impl FnMut(&Value) + Send + 'static) {
+    std::thread::spawn(move || stream_node(url, stop, f));
 }
 
 fn rand_string(n: usize, chars: &str) -> String {
@@ -131,12 +137,13 @@ pub fn items(v: &Value) -> Vec<Value> {
     }
 }
 
-enum Phase { Idle, Lobby, Game { last_seq: i64, last_disc: i64, last_chat: Option<String>, tick: u32 } }
+enum Phase { Idle, Lobby, Game }
 
 struct Worker {
     agent: ureq::Agent, tx: Sender<Evt>, uid: String,
     code: String, slot: usize, host: bool, phase: Phase,
     stream_stop: Option<Arc<AtomicBool>>,
+    seq: Arc<AtomicI64>, // highest moveSeq seen or pushed: our own writes echo back through the stream
 }
 
 type R<T> = Result<T, String>;
@@ -146,7 +153,7 @@ impl Worker {
         let agent = ureq::AgentBuilder::new()
             .tls_connector(Arc::new(native_tls::TlsConnector::new().expect("tls")))
             .timeout(Duration::from_secs(10)).build();
-        Worker { agent, tx, uid, code: String::new(), slot: 0, host: false, phase: Phase::Idle, stream_stop: None }
+        Worker { agent, tx, uid, code: String::new(), slot: 0, host: false, phase: Phase::Idle, stream_stop: None, seq: Arc::new(AtomicI64::new(0)) }
     }
 
     fn url(&self, path: &str) -> String {
@@ -185,18 +192,54 @@ impl Worker {
     }
 
     fn stop_stream(&mut self) { if let Some(s) = self.stream_stop.take() { s.store(true, Ordering::Relaxed); } }
-    fn start_rematch_stream(&mut self) {
+    /// One SSE stream per node that matters in a game: state, disconnects, chat, rematch votes.
+    fn start_streams(&mut self, seq: i64) {
         self.stop_stream();
         let stop = Arc::new(AtomicBool::new(false));
         self.stream_stop = Some(stop.clone());
-        let url = self.url(&format!("rooms/{}/rematch", self.code));
-        let tx = self.tx.clone();
-        std::thread::spawn(move || stream_rematch(url, tx, stop));
+        self.seq.store(seq, Ordering::Relaxed);
+        let url = |n: &str| self.url(&format!("rooms/{}/{n}", self.code));
+        let (tx, seq) = (self.tx.clone(), self.seq.clone());
+        let t = tx.clone();
+        spawn_stream(url("state"), stop.clone(), move |v| {
+            let s = v["moveSeq"].as_i64().unwrap_or(0);
+            if s > seq.fetch_max(s, Ordering::Relaxed) { let _ = t.send(Evt::State(v.clone())); }
+        });
+        let (t, mut last) = (tx.clone(), 0i64);
+        spawn_stream(url("disconnected"), stop.clone(), move |v| {
+            let ts = v["ts"].as_i64().unwrap_or(0);
+            if ts > last { last = ts; let _ = t.send(Evt::Disc(v.clone())); }
+        });
+        let (t, mut seen) = (tx.clone(), HashSet::<String>::new());
+        spawn_stream(url("chat"), stop.clone(), move |v| {
+            let Some(o) = v.as_object() else { return };
+            let mut keys: Vec<String> = o.keys().filter(|k| !seen.contains(*k)).cloned().collect();
+            keys.sort(); // push ids sort by time
+            if keys.is_empty() { return; }
+            let msgs = keys.iter().map(|k| o[k].clone()).collect();
+            seen.extend(keys);
+            let _ = t.send(Evt::Chat(msgs));
+        });
+        spawn_stream(url("rematch"), stop, move |v| { let _ = tx.send(Evt::Rematch(v.clone())); });
     }
 
     fn enter_lobby(&mut self, code: String, slot: usize, host: bool) {
         self.code = code.clone(); self.slot = slot; self.host = host; self.phase = Phase::Lobby;
         let _ = self.tx.send(Evt::Joined { code, slot, host });
+        self.sync_clock();
+    }
+
+    /// Learn the Firebase server clock offset (REST has no .info/serverTimeOffset): write a server
+    /// timestamp, read it back, compare with the midpoint of our own clock.
+    fn sync_clock(&self) {
+        let path = format!("rooms/{}/clock/{}", self.code, self.uid);
+        let t0 = now_ms();
+        if self.put(&path, &json!({ ".sv": "timestamp" })).is_err() { return; }
+        let t1 = now_ms();
+        if let Some(ts) = self.get(&path).ok().and_then(|v| v.as_i64()) {
+            crate::online::CLOCK_MS.store(ts - ((t0 + t1) / 2) as i64, Ordering::Relaxed);
+        }
+        let _ = self.delete(&path);
     }
 
     fn open_slot(room: &Value) -> Option<usize> {
@@ -286,7 +329,7 @@ impl Worker {
             Cmd::Push(state) => {
                 let seq = state["moveSeq"].as_i64().unwrap_or(0);
                 let over = state["over"] == true;
-                if let Phase::Game { last_seq, .. } = &mut self.phase { *last_seq = (*last_seq).max(seq); }
+                self.seq.fetch_max(seq, Ordering::Relaxed);
                 self.put(&format!("rooms/{}/state", self.code), &state)?;
                 if over { self.put(&format!("rooms/{}/status", self.code), &json!("over"))?; }
                 if state["rematch"] == true { self.put(&format!("rooms/{}/status", self.code), &json!("playing"))?; }
@@ -315,63 +358,21 @@ impl Worker {
     }
 
     fn poll(&mut self) -> R<()> {
-        match &mut self.phase {
+        match self.phase {
             Phase::Idle => {}
             Phase::Lobby => {
                 let room = self.get(&format!("rooms/{}", self.code))?;
                 if room.is_null() { self.stop_stream(); self.phase = Phase::Idle; let _ = self.tx.send(Evt::RoomGone); return Ok(()); }
                 if room["status"] == "playing" && !room["state"].is_null() {
                     let seq = room["state"]["moveSeq"].as_i64().unwrap_or(0);
-                    self.phase = Phase::Game { last_seq: seq, last_disc: 0, last_chat: None, tick: 0 };
-                    self.start_rematch_stream();
+                    self.phase = Phase::Game;
+                    self.start_streams(seq);
                     let _ = self.tx.send(Evt::GameStart(room));
                 } else {
                     let _ = self.tx.send(Evt::Room(room));
                 }
             }
-            Phase::Game { last_seq, last_disc, tick, .. } => {
-                let (ls, ld) = (*last_seq, *last_disc);
-                *tick += 1;
-                let slow = *tick % 2 == 0; // chat / rematch / disconnects are checked every other poll
-                let code = self.code.clone();
-                let seq = self.get(&format!("rooms/{code}/state/moveSeq"))?.as_i64().unwrap_or(0);
-                if seq > ls {
-                    let st = self.get(&format!("rooms/{code}/state"))?;
-                    if !st.is_null() {
-                        if let Phase::Game { last_seq, .. } = &mut self.phase { *last_seq = seq; }
-                        let _ = self.tx.send(Evt::State(st));
-                    }
-                }
-                if !slow { return Ok(()); }
-                if let Ok(d) = self.get(&format!("rooms/{code}/disconnected")) {
-                    let ts = d["ts"].as_i64().unwrap_or(0);
-                    if ts > ld {
-                        if let Phase::Game { last_disc, .. } = &mut self.phase { *last_disc = ts; }
-                        let _ = self.tx.send(Evt::Disc(d));
-                    }
-                }
-                // chat: only messages newer than the last key we saw ($key is a built-in index)
-                let last = if let Phase::Game { last_chat, .. } = &self.phase { last_chat.clone() } else { None };
-                let q = match last.as_deref() {
-                    None | Some("") => "orderBy=%22%24key%22&limitToLast=80".to_string(),
-                    Some(k) => format!("orderBy=%22%24key%22&startAt=%22{k}%22"),
-                };
-                // chat, rematch and disconnects must never block each other: ignore a failed read, retry next poll
-                let chat = self.get(&format!("rooms/{code}/chat?{q}")).unwrap_or(Value::Null);
-                if let Some(o) = chat.as_object() {
-                    let mut keys: Vec<&String> = o.keys().filter(|k| Some(*k) != last.as_ref()).collect();
-                    keys.sort();
-                    if let Some(newest) = keys.last().map(|k| (*k).clone()) {
-                        let msgs: Vec<Value> = keys.iter().map(|k| o[*k].clone()).collect();
-                        if let Phase::Game { last_chat, .. } = &mut self.phase { *last_chat = Some(newest); }
-                        let _ = self.tx.send(Evt::Chat(msgs));
-                    } else if last.is_none() {
-                        if let Phase::Game { last_chat, .. } = &mut self.phase { *last_chat = Some(String::new()); }
-                    }
-                } else if last.is_none() {
-                    if let Phase::Game { last_chat, .. } = &mut self.phase { *last_chat = Some(String::new()); }
-                }
-            }
+            Phase::Game => {} // everything arrives over the streams
         }
         Ok(())
     }

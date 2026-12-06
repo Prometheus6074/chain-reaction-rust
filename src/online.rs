@@ -6,6 +6,21 @@ use serde_json::{json, Value};
 
 pub const TURN_SECS: f64 = 30.0;
 
+/// Firebase server clock minus ours, in ms; i64::MIN until measured (then we trust our own clock).
+pub static CLOCK_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(i64::MIN);
+
+/// Local time at which the turn that began with state `d` runs out: its server write time + TURN_SECS,
+/// like the web, so both clients count down to the same moment however long the animation took.
+pub fn deadline_from(d: &Value, now: f64) -> f64 {
+    let local_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_millis() as i64);
+    deadline_at(d, now, local_ms, CLOCK_MS.load(std::sync::atomic::Ordering::Relaxed))
+}
+fn deadline_at(d: &Value, now: f64, local_ms: i64, clock_ms: i64) -> f64 {
+    let Some(ts) = d["ts"].as_i64().filter(|_| clock_ms != i64::MIN) else { return now + TURN_SECS };
+    let left = (ts + (TURN_SECS * 1000.) as i64 - local_ms - clock_ms) as f64 / 1000.;
+    now + left.clamp(0., TURN_SECS)
+}
+
 pub fn serialize(g: &Game, seq: i64, uid: &str, mv: Option<(usize, usize)>, timers: &[f64], ability: Option<&Value>) -> Value {
     let rows: Vec<Value> = (0..g.rows).map(|r| {
         Value::Array((0..g.cols).map(|c| {
@@ -89,6 +104,16 @@ pub fn timers_from(d: &Value) -> Option<Vec<f64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deadline_follows_the_server_write_time() {
+        let st = json!({ "ts": 100_000 });
+        // our clock is 5 s behind the server (clock_ms = +5000); the state was written 10 s ago on the server
+        assert!((deadline_at(&st, 50., 105_000, 5_000) - 70.).abs() < 1e-6);
+        assert_eq!(deadline_at(&st, 50., 0, i64::MIN), 80., "unmeasured clock: full turn from now");
+        assert_eq!(deadline_at(&json!({ "ts": { ".sv": "timestamp" } }), 50., 0, 0), 80., "no usable ts");
+        assert_eq!(deadline_at(&st, 50., 1_000_000, 0), 50., "long expired clamps to now");
+    }
 
     #[test]
     fn state_round_trips_through_json() {
