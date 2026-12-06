@@ -1259,7 +1259,7 @@ async fn main() {
                         if sure { exit = true; } else { ng_at = Some(now); }
                     }
                 } else if !(p.g.over && matches!(p.phase, Phase::Idle)) && button("Leave game", w / 2. - 150., by, 160., 44., GRAY) { exit = true; }
-                if show_settings { p.block = Some(Rect::new(0., 0., w, h)); }
+                if show_settings { p.block = Some(Rect::new(0., 0., w, h)); } else if p.online.is_none() { p.block = None; } // offline has no chat panel to reset it
                 if is_key_pressed(KeyCode::Escape) && !show_settings {
                     if p.g.over && matches!(p.phase, Phase::Idle) { exit = true; } else { leave_ask = !leave_ask; }
                 }
@@ -1348,7 +1348,7 @@ async fn main() {
             screen = s;
         }
         ui::block_input(false);
-        settings_t = (settings_t + if show_settings { 1. } else { -1. } * dt as f32 / 0.18).clamp(0., 1.);
+        settings_t = (settings_t + (if show_settings { 1. } else { -1. }) * dt as f32 / 0.18).clamp(0., 1.);
         if settings_t > 0. {
             let (pw, ph) = (460f32.min(w - 20.), 440f32);
             let (px, py) = (w / 2. - pw / 2., ((h - ph) / 2.).max(10.) + (1. - settings_t) * 24.);
