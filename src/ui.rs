@@ -262,6 +262,10 @@ pub fn mode_icon(kind: u8, cx: f32, cy: f32, c: Color) {
             let pt = |d: f32| { let a = d.to_radians(); (cx + 6. * a.sin(), cy + 1. - 6. * a.cos()) };
             for k in 0..9 { let (a, b) = (pt(40. + k as f32 * 35.), pt(40. + (k + 1) as f32 * 35.)); draw_line(a.0, a.1, b.0, b.1, t, c); }
         }
+        17 => { // chat bubble
+            let p = [(-9., 9.), (-9., -7.), (-7., -9.), (7., -9.), (9., -7.), (9., 3.), (7., 5.), (-5., 5.), (-9., 9.)];
+            for w in p.windows(2) { draw_line(cx + w[0].0 * 0.75, cy + w[0].1 * 0.75 - 1., cx + w[1].0 * 0.75, cy + w[1].1 * 0.75 - 1., t, c); }
+        }
         _ => { // gear
             draw_circle_lines(cx, cy, 2.5, t, c); draw_circle_lines(cx, cy, 6., t, c);
             for k in 0..8 { let a = k as f32 * TAU / 8.; draw_line(cx + 6. * a.cos(), cy + 6. * a.sin(), cx + 8.5 * a.cos(), cy + 8.5 * a.sin(), 2.5, c); }

@@ -180,7 +180,7 @@ struct Play {
     cmds: Vec<Cmd>,           // network commands for the main loop to send
     elim_push: bool,          // push the result when the current Elim animation ends
     chat: Vec<(String, u32, String, bool)>, // name, colour, text, system
-    chat_open: bool, chat_unread: u32, chat_input: String, chat_focus: &'static str,
+    chat_open: bool, chat_unread: u32, chat_input: String, chat_focus: &'static str, chat_scroll: f32, chat_fs: f32,
     rematch: Value, my_vote: Option<bool>, vote_deadline: f64, left_during: bool,
     toast: (String, f64),
     block: Option<Rect>,      // screen area covered by the chat panel (ignore board clicks there)
@@ -219,7 +219,7 @@ impl Play {
             phase: Phase::Idle, job: None, ai_ready_at: 0., won_sfx: false,
             online: None, inbox: VecDeque::new(), discs: VecDeque::new(), remote_final: None, mine: false,
             last_move: None, pending_ability: None, cmds: vec![], seq: 0, deadline: 0., notice: String::new(),
-            elim_push: false, chat: vec![], chat_open: false, chat_unread: 0, chat_input: String::new(), chat_focus: "",
+            elim_push: false, chat: vec![], chat_open: false, chat_unread: 0, chat_input: String::new(), chat_focus: "", chat_scroll: 0., chat_fs: 11.,
             rematch: Value::Null, my_vote: None, vote_deadline: 0., left_during: false, toast: (String::new(), 0.), block: None, start_clock: 0., leave: false, after: After::Move, ambient: (0, 0., -10.), sandbox: false, gain: None, gain_commit: None, orbs_before: 0, targeting: None, flashes: vec![], won_at: -1., born: -1., left_side: None, low: false, shake: None, pops: vec![], pings: vec![],
             clocks: if s.timed > 0 { vec![s.timed as f64; s.order.len()] } else { vec![] },
         }
@@ -248,7 +248,7 @@ impl Play {
             inbox: VecDeque::new(), discs: VecDeque::new(), remote_final: None, mine: false,
             last_move: None, pending_ability: None, cmds: vec![], seq: room["state"]["moveSeq"].as_i64().unwrap_or(1),
             deadline: deadline_from(&room["state"], now), notice: String::new(),
-            elim_push: false, chat, chat_open: false, chat_unread: 0, chat_input: String::new(), chat_focus: "",
+            elim_push: false, chat, chat_open: false, chat_unread: 0, chat_input: String::new(), chat_focus: "", chat_scroll: 0., chat_fs: 11.,
             rematch: Value::Null, my_vote: None, vote_deadline: 0., left_during: false, toast: (String::new(), 0.), block: None, start_clock, leave: false, after: After::Move, ambient: (0, 0., -10.), sandbox: false, gain: None, gain_commit: None, orbs_before: 0, targeting: None, flashes: vec![], won_at: -1., born: -1., left_side: None, low: false, shake: None, pops: vec![], pings: vec![],
         }
     }
@@ -265,7 +265,17 @@ impl Play {
         load_into(&mut self.g, d);
         if !self.clocks.is_empty() { if let Some(t) = timers_from(d) { if t.len() == self.clocks.len() { self.clocks = t; } } }
     }
-    fn say(&mut self, text: String) { self.chat.push((String::new(), 0xffffff, text, true)); if !self.chat_open { self.chat_unread += 1; } }
+    fn say(&mut self, text: String) { self.chat.push((String::new(), 0xffffff, text, true)); self.chat_scroll = 0.; if !self.chat_open { self.chat_unread += 1; } }
+    fn toggle_chat(&mut self) {
+        self.chat_open = !self.chat_open;
+        if self.chat_open { self.chat_unread = 0; self.chat_scroll = 0.; }
+        self.chat_focus = if self.chat_open { "chat" } else { "" };
+    }
+    /// The web's rematch overlay is up: we proposed or accepted and wait, or someone else proposed and we must answer.
+    fn rematch_ui(&self) -> bool {
+        self.online.is_some() && self.g.over && !self.left_during && (self.my_vote == Some(true)
+            || (self.my_vote.is_none() && !self.rematch.is_null() && net::items(&self.rematch).iter().any(|x| x == "yes")))
+    }
 
     // ---- rematch ----
     fn vote(&mut self, yes: bool) {
@@ -823,6 +833,37 @@ impl OnlineUi {
     }
 }
 
+/// Word wrap at a pixel size, breaking over-long words like CSS word-break: break-word.
+fn wrap_px(face: Face, text: &str, size: f32, maxw: f32) -> Vec<String> {
+    let mw = |s: &str| ui::measure_face(face, s, size).width;
+    let mut lines = vec![]; let mut cur = String::new();
+    for word in text.split_whitespace() {
+        let t = if cur.is_empty() { word.to_string() } else { format!("{cur} {word}") };
+        if mw(&t) <= maxw { cur = t; continue; }
+        if !cur.is_empty() { lines.push(std::mem::take(&mut cur)); }
+        for ch in word.chars() {
+            let mut t = cur.clone(); t.push(ch);
+            if mw(&t) > maxw && !cur.is_empty() { lines.push(std::mem::take(&mut cur)); }
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() || lines.is_empty() { lines.push(cur); }
+    lines
+}
+
+/// The web's .cr-toast (green box low on the screen, 0.3 s fade) for a toast that ends at `until`.
+fn game_toast(msg: &str, until: f64, now: f64, cx: f32, h: f32) {
+    let rem = (until - now) as f32;
+    if rem <= 0. { return; }
+    let a = ((3.5 - rem) / 0.3).clamp(0., 1.).min(rem / 0.3).min(1.);
+    let tw = measure_text(msg, None, 18, 1.).width + 44.;
+    let (tx, ty) = (cx - tw / 2., h - 100. + (1. - a) * 14.);
+    glow(tx, ty, tw, 40., 8., col(0x1fd97a, 0.13 * a), 14.);
+    rrect(tx, ty, tw, 40., 8., col(0x0f0f1e, a));
+    rrect_lines(tx, ty, tw, 40., 8., 1., col(0x1fd97a, 0.47 * a));
+    text_c(msg, cx, ty + 26., 18., col(0x1fd97a, a));
+}
+
 fn wrap(text: &str, size: u16, maxw: f32) -> Vec<String> {
     let mut lines = vec![]; let mut cur = String::new();
     for word in text.split_whitespace() {
@@ -873,7 +914,7 @@ async fn main() {
         let mut typed: Vec<char> = vec![];
         while let Some(c) = get_char_pressed() { if !c.is_control() { typed.push(c); } }
         if is_key_pressed(KeyCode::F11) { st.fullscreen = !st.fullscreen; set_fullscreen(st.fullscreen); st.save(); }
-        ui::block_input(show_settings || exit_ask); // the panel sits on top; the screen under it keeps running but ignores input
+        ui::block_input(show_settings || exit_ask || matches!(&screen, Screen::Game(p) if p.rematch_ui())); // the panel sits on top; the screen under it keeps running but ignores input
         if show_settings { typed.clear(); }
         wanted = match &screen { Screen::Game(p) if p.online.is_some() => "multiplayer", Screen::Game(_) => "singleplayer", _ => "menu" };
 
@@ -903,7 +944,8 @@ async fn main() {
                     }
                     (Evt::RoomGone, Screen::Online(u)) => { if u.stage == Stage::Waiting && !u.host { u.toast = Some(("Host left — the room has been closed.".into(), now, 4.)); } u.stage = Stage::Menu; u.status.clear(); }
                     (Evt::GameStart(room), Screen::Online(u)) => {
-                        let p = Play::new_online(&room, u.slot, &n.uid, u.host, now);
+                        let mut p = Play::new_online(&room, u.slot, &n.uid, u.host, now);
+                        p.chat_open = w >= 900.; // web: the chat is docked open on wide windows
                         next = Some(Screen::Game(Box::new(p)));
                     }
                     (Evt::State(v), Screen::Game(p)) => {
@@ -915,8 +957,9 @@ async fn main() {
                             let c = mg["color"].as_str().and_then(|s| u32::from_str_radix(s.trim_start_matches('#'), 16).ok()).unwrap_or(0xffffff);
                             p.chat.push((mg["name"].as_str().unwrap_or("").to_string(), c, mg["text"].as_str().unwrap_or("").to_string(), sys));
                             if !p.chat_open { p.chat_unread += 1; sfx.ping(); }
+                            p.chat_scroll = 0.; // web: scrollTop = scrollHeight on every new message
                         }
-                        let extra = p.chat.len().saturating_sub(120); p.chat.drain(..extra);
+                        let extra = p.chat.len().saturating_sub(80); p.chat.drain(..extra);
                     }
                     (Evt::Rematch(v), Screen::Game(p)) => p.on_rematch(v, now),
                     (Evt::Disc(d), Screen::Game(p)) => {
@@ -1510,39 +1553,106 @@ async fn main() {
                 if nuke && button("Roster", w / 2. - 55., by + 52., 110., 32., GRAY) { roster.open = true; }
                 if nuke { mode_icon(2, w / 2. - 38., by + 68., col(DIM, 1.)); }
                 if p.online.is_some() {
-                    if now < p.toast.1 { text_c(&p.toast.0, w / 2., h - 40., 24., WHITE); }
-                    let label = if p.chat_unread > 0 { format!("Chat ({})", p.chat_unread) } else { "Chat".to_string() };
-                    if button(&label, w / 2. + 90., by, 120., 44., if p.chat_unread > 0 { col(0xffcc00, 1.) } else { GRAY }) {
-                        p.chat_open = !p.chat_open; p.chat_unread = 0; p.chat_focus = if p.chat_open { "chat" } else { "" };
-                    }
+                    let live = !show_settings && !p.rematch_ui(); // the settings panel and the rematch overlay sit above the chat
+                    let (mx, my) = mouse_position();
+                    let click = live && is_mouse_button_pressed(MouseButton::Left);
+                    // footer button (web: the undo button becomes the chat toggle) with a red dot while there is unread chat
+                    if button("", w / 2. + 20., by, 44., 44., GRAY) { p.toggle_chat(); }
+                    mode_icon(17, w / 2. + 42., by + 22., col(DIM, 1.));
+                    if p.chat_unread > 0 { let (dx, dy) = (w / 2. + 57.5, by + 6.5); draw_circle(dx, dy, 7., col(0xff3355, 0.3)); draw_circle(dx, dy, 3.5, col(0xff3355, 1.)); }
                     if p.chat_open {
-                        let pr = Rect::new(w - 330., 60., 320., h - 130.);
-                        p.block = Some(pr);
-                        draw_rectangle(pr.x, pr.y, pr.w, pr.h, Color::new(0.05, 0.05, 0.1, 0.94));
-                        draw_rectangle_lines(pr.x, pr.y, pr.w, pr.h, 2., GRAY);
-                        let mut y = pr.y + pr.h - 66.;
-                        'msgs: for (name, c, text, sys) in p.chat.iter().rev() {
-                            let full = if *sys { text.clone() } else { format!("{name}: {text}") };
-                            let lines = wrap(&full, 18, pr.w - 20.);
-                            for line in lines.iter().rev() {
-                                if y < pr.y + 24. { break 'msgs; }
-                                draw_text(line, pr.x + 10., y, 18., if *sys { GRAY } else { col(*c, 1.) });
-                                y -= 22.;
+                        let (pw, top, bot) = (220f32, 44f32, h - 50.);
+                        p.block = Some(Rect::new(0., 0., pw, h));
+                        let (fs, tw) = (p.chat_fs, pw - 24.);
+                        // messages are top-aligned; chat_scroll counts pixels scrolled up from the bottom
+                        let hs: Vec<(Vec<String>, f32)> = p.chat.iter().map(|(_, _, t, sys)| {
+                            let sz = if *sys { fs * 0.91 } else { fs };
+                            let l = wrap_px(Face::Mono, t, sz, tw);
+                            let hh = l.len() as f32 * sz * 1.4 + if *sys { 0. } else { fs * 0.82 * 1.25 + 2. };
+                            (l, hh)
+                        }).collect();
+                        let total = 20. + hs.iter().map(|x| x.1).sum::<f32>() + 8. * hs.len().saturating_sub(1) as f32;
+                        let view = bot - top;
+                        let max_s = (total - view).max(0.);
+                        let wy = mouse_wheel().1;
+                        if live && wy != 0. && mx <= pw && my >= top && my <= bot { p.chat_scroll += wy.signum() * 48.; }
+                        p.chat_scroll = p.chat_scroll.clamp(0., max_s);
+                        for k in 0..6 { draw_rectangle(pw + k as f32 * 4., 0., 4., h, Color::new(0., 0., 0., 0.4 * (1. - k as f32 / 6.).powi(2))); }
+                        draw_rectangle(0., 0., pw, h, col(0x0f0f1e, 1.));
+                        let mut y = top + 10. - (max_s - p.chat_scroll);
+                        for ((name, c, _, sys), (lines, hh)) in p.chat.iter().zip(&hs) {
+                            if y + hh > top && y < bot {
+                                let mut ly = y;
+                                if !*sys { let nsz = fs * 0.82; draw_spaced(Face::Mono, &name.to_uppercase(), 12., ly + nsz, nsz, 0.1, col(*c, 1.)); ly += nsz * 1.25 + 2.; }
+                                let sz = if *sys { fs * 0.91 } else { fs };
+                                for l in lines { if ly + sz * 1.4 > top && ly < bot { draw_text(l, 12., ly + sz, sz, col(if *sys { DIM } else { TEXT }, 1.)); } ly += sz * 1.4; }
                             }
-                            y -= 4.;
+                            y += hh + 8.;
                         }
+                        if max_s > 0. { let th = (view * view / total).max(16.); rrect(pw - 4., top + (view - th) * (1. - p.chat_scroll / max_s), 3., th, 1.5, col(ui::BORDER, 1.)); }
+                        // header and input row are drawn over the message area so scrolled lines never spill into them
+                        draw_rectangle(0., 0., pw, top, col(0x0f0f1e, 1.)); draw_line(0., top, pw, top, 1., col(ui::BORDER, 1.));
+                        draw_rectangle(0., bot, pw, 50., col(0x0f0f1e, 1.)); draw_line(0., bot, pw, bot, 1., col(ui::BORDER, 1.));
+                        draw_line(pw - 0.5, 0., pw - 0.5, h, 1., col(ui::BORDER, 1.));
+                        draw_spaced(Face::Bold, "CHAT", 14., 27., 11., 0.18, col(TEXT, 1.));
+                        for (x, plus) in [(137f32, false), (161., true)] { // A- / A+ (9-22 px)
+                            let hv = live && mx >= x && mx <= x + 22. && my >= 12. && my <= 34.;
+                            rrect_lines(x, 12., 22., 22., 4., 1., if hv { col(0xcc44ff, 0.4) } else { col(ui::BORDER, 1.) });
+                            let c = col(if hv { TEXT } else { DIM }, 1.);
+                            draw_line(x + 7., 23., x + 15., 23., 1.5, c);
+                            if plus { draw_line(x + 11., 19., x + 11., 27., 1.5, c); }
+                            if hv && click { p.chat_fs = (p.chat_fs + if plus { 1. } else { -1. }).clamp(9., 22.); }
+                        }
+                        let hv = live && mx >= 185. && mx <= 206. && my >= 12. && my <= 34.;
+                        let c = col(if hv { TEXT } else { DIM }, 1.);
+                        draw_line(191., 18.5, 200., 27.5, 1.5, c); draw_line(200., 18.5, 191., 27.5, 1.5, c);
+                        if hv && click { p.toggle_chat(); }
+                        let (ix, iy, iw, ih) = (12f32, bot + 10., pw - 24. - 6. - 36., 30f32);
+                        if click && mx <= pw { p.chat_focus = if mx >= ix && mx <= ix + iw && my >= iy && my <= iy + ih { "chat" } else { "" }; }
                         let mut buf = std::mem::take(&mut p.chat_input);
-                        let mut fcs = p.chat_focus;
-                        field("chat", "", pr.x + 10., pr.y + pr.h - 50., pr.w - 20., &mut buf, &mut fcs, &typed, 120, false);
-                        p.chat_focus = fcs;
-                        if is_key_pressed(KeyCode::Enter) && !buf.trim().is_empty() && p.chat_focus == "chat" {
-                            if let Some(o) = &p.online {
-                                p.cmds.push(Cmd::Chat(serde_json::json!({ "playerIndex": o.me, "name": o.names[o.me], "color": PALETTE[p.players[o.me]], "text": buf.trim(), "ts": (get_time() * 1000.) as i64 })));
+                        let focused = p.chat_focus == "chat";
+                        if focused && live {
+                            for &c in &typed { if buf.chars().count() < 120 { buf.push(c); } }
+                            if is_key_pressed(KeyCode::Backspace) { buf.pop(); }
+                        }
+                        rrect(ix, iy, iw, ih, 6., col(ui::CARD, 1.));
+                        rrect_lines(ix, iy, iw, ih, 6., 1., if focused { col(0xcc44ff, 0.4) } else { col(ui::BORDER, 1.) });
+                        let caret = if focused && (get_time() * 2.) as i64 % 2 == 0 { "|" } else { "" };
+                        if buf.is_empty() { draw_text("Say something...", ix + 10., iy + 20., 11., col(DIM, 1.)); if !caret.is_empty() { draw_text("|", ix + 10., iy + 20., 11., col(TEXT, 1.)); } }
+                        else {
+                            let full = format!("{buf}{caret}");
+                            let mut sh = full.as_str(); // show the tail when the text is wider than the box
+                            while sh.chars().count() > 1 && ui::measure_face(Face::Mono, sh, 11.).width > iw - 20. { sh = &sh[sh.char_indices().nth(1).unwrap().0..]; }
+                            draw_text(sh, ix + 10., iy + 20., 11., col(TEXT, 1.));
+                        }
+                        let sx = ix + iw + 6.;
+                        let hv = live && mx >= sx && mx <= sx + 36. && my >= iy && my <= iy + ih;
+                        rrect(sx, iy, 36., ih, 6., col(0xcc44ff, if hv { 0.2 } else { 0.133 }));
+                        rrect_lines(sx, iy, 36., ih, 6., 1., col(0xcc44ff, if hv { 1. } else { 0.4 }));
+                        let (ax, ay, pc) = (sx + 18., iy + 15., col(0xcc44ff, 1.));
+                        draw_line(ax - 5., ay, ax + 5., ay, 1.5, pc); draw_line(ax + 5., ay, ax + 1., ay - 4., 1.5, pc); draw_line(ax + 5., ay, ax + 1., ay + 4., 1.5, pc);
+                        if (hv && click) || (focused && live && is_key_pressed(KeyCode::Enter)) {
+                            if !buf.trim().is_empty() {
+                                if let Some(o) = &p.online {
+                                    p.cmds.push(Cmd::Chat(serde_json::json!({ "playerIndex": o.me, "name": o.names[o.me], "color": PALETTE[p.players[o.me]], "text": buf.trim(), "ts": (get_time() * 1000.) as i64 })));
+                                }
+                                buf.clear();
                             }
-                            buf.clear();
                         }
                         p.chat_input = buf;
                     } else { p.block = None; }
+                    if w < 900. { // narrow windows: round floating toggle with the unread badge (web #chat-toggle-btn)
+                        let (tx, ty) = (35., h - 93.);
+                        draw_circle(tx, ty, 21., col(0x0f0f1e, 1.)); draw_circle_lines(tx, ty, 21., 1., col(ui::BORDER, 1.));
+                        mode_icon(17, tx, ty, col(DIM, 1.));
+                        if p.chat_unread > 0 {
+                            let s = if p.chat_unread > 9 { "9+".to_string() } else { p.chat_unread.to_string() };
+                            let bw = (spaced_width(Face::Bold, &s, 8., 0.) + 6.).max(14.);
+                            rrect(tx + 21. - 4. - bw, ty - 21. + 4., bw, 14., 7., col(0xff3355, 1.));
+                            spaced_c(Face::Bold, &s, tx + 21. - 4. - bw / 2., ty - 21. + 4. + 10.5, 8., 0., WHITE);
+                        }
+                        if click && (mx - tx).hypot(my - ty) < 21. { p.toggle_chat(); }
+                    }
                 }
                 let mut exit = false;
                 if p.online.is_none() {
@@ -1556,8 +1666,8 @@ async fn main() {
                     mode_icon(4, w / 2. + 102., by + 22., col(DIM, 1.));
                 } else {
                     if !(p.g.over && matches!(p.phase, Phase::Idle)) && button("Leave game", w / 2. - 150., by, 160., 44., GRAY) { exit = true; }
-                    if button("", w / 2. + 220., by, 44., 44., GRAY) { show_settings = true; }
-                    mode_icon(4, w / 2. + 242., by + 22., col(DIM, 1.));
+                    if button("", w / 2. + 74., by, 44., 44., GRAY) { show_settings = true; }
+                    mode_icon(4, w / 2. + 96., by + 22., col(DIM, 1.));
                 }
                 if show_settings { p.block = Some(Rect::new(0., 0., w, h)); } else if p.online.is_none() { p.block = None; } // offline has no chat panel to reset it
                 if is_key_pressed(KeyCode::Escape) && !show_settings {
@@ -1586,12 +1696,7 @@ async fn main() {
                     let c = col(p.color(wi), 1.);
                     let wname = p.online.as_ref().map_or(NAMES[p.players[wi]].to_string(), |o| o.names[wi].clone());
                     let online = p.online.is_some();
-                    let can_vote = !p.left_during && p.my_vote.is_none();
-                    let status = if !online { "" } else if p.left_during { "Rematch unavailable: a player left" }
-                        else if p.my_vote == Some(true) { "Waiting for everyone to accept the rematch..." } else { "" };
-                    let votes_n = if online && p.my_vote == Some(true) { p.players.len() } else { 0 };
-                    let extra = if status.is_empty() { 0. } else { 34. } + votes_n as f32 * 24. + if votes_n > 0 { 8. } else { 0. };
-                    let (cw, chh) = (380f32.min(w - 20.), 356. + extra);
+                    let (cw, chh) = (380f32.min(w - 20.), 356.);
                     let ct = h / 2. - chh / 2.;
                     // card pops in: scale .55 -> 1 with a little overshoot (web popin .38 s)
                     let (c1, u) = (1.70158f32, t - 1.);
@@ -1629,17 +1734,21 @@ async fn main() {
                             if button("Rematch", w / 2. - 150., ly, 140., 48., c) { next = Some(Screen::Game(Box::new(Play::new(&setup)))); }
                             if button("Exit", w / 2. + 10., ly, 140., 48., GRAY) { next = Some(Screen::Menu); }
                         } else {
-                            if can_vote {
-                                if button("Rematch", w / 2. - 150., ly, 140., 48., c) { p.vote(true); }
-                                if button("Exit", w / 2. + 10., ly, 140., 48., GRAY) { p.leave = true; }
-                            } else if button("Exit", w / 2. - 70., ly, 140., 48., GRAY) { p.leave = true; }
-                            if !status.is_empty() { text_c(status, w / 2., ly + 74., 18., if p.left_during { GRAY } else { WHITE }); }
-                            if p.my_vote == Some(true) {
-                                let votes = net::items(&p.rematch);
-                                for i in 0..p.players.len() {
-                                    let v = votes.get(i).and_then(|x| x.as_str()).unwrap_or("...");
-                                    let nm = p.online.as_ref().map(|o| o.names[i].clone()).unwrap_or_default();
-                                    text_c(&format!("{nm}: {v}"), w / 2., ly + 104. + i as f32 * 24., 20., col(p.color(i), 1.));
+                            let (rbx, rby) = (w / 2. - 150., ly);
+                            if p.left_during { // web: greyed out and disabled, a tooltip says why
+                                let g = 0.3 * c.r + 0.59 * c.g + 0.11 * c.b;
+                                rrect(rbx, rby, 140., 48., 9., Color::new(g, g, g, 0.04));
+                                rrect_lines(rbx, rby, 140., 48., 9., 1.5, Color::new(g, g, g, 0.14));
+                                spaced_c(Face::Bold, "REMATCH", rbx + 70., rby + 24. + 16.3 * 0.36, 16.3, 0.14, Color::new(g, g, g, 0.3));
+                            } else if button("Rematch", rbx, rby, 140., 48., c) { p.vote(true); }
+                            if button("Exit", w / 2. + 10., ly, 140., 48., GRAY) { p.leave = true; }
+                            if p.left_during {
+                                let (mx, my) = mouse_position();
+                                if mx >= rbx && mx <= rbx + 140. && my >= rby && my <= rby + 48. {
+                                    let t = "A player left — rematch unavailable";
+                                    let tw = ui::measure_face(Face::Mono, t, 12.).width + 16.;
+                                    rrect(mx + 10., my + 20., tw, 24., 4., col(0x0f0f1e, 1.)); rrect_lines(mx + 10., my + 20., tw, 24., 4., 1., col(ui::BORDER, 1.));
+                                    draw_text(t, mx + 18., my + 36., 12., col(TEXT, 1.));
                                 }
                             }
                             if p.leave {
@@ -1653,19 +1762,59 @@ async fn main() {
         }
 
         if let Screen::Game(p) = &mut screen {
-            // someone else proposed a rematch: ask, auto-decline after 10 s
-            if p.online.is_some() && p.g.over && !p.left_during && p.my_vote.is_none() && !p.rematch.is_null() {
+            // web #rematch-overlay: "X wants a rematch!" with Accept / Decline and a 10 s auto-decline, or "Waiting for all players..."
+            ui::block_input(show_settings || exit_ask);
+            if p.rematch_ui() {
+                let np = p.players.len();
+                let (names, me) = { let o = p.online.as_ref().unwrap(); (o.names.clone(), o.me) };
                 let votes = net::items(&p.rematch);
-                if let Some(pi) = votes.iter().position(|x| x == "yes") {
-                    draw_rectangle(0., 0., w, h, Color::new(0., 0., 0., 0.8));
-                    let who = p.online.as_ref().map(|o| o.names[pi].clone()).unwrap_or_default();
-                    text_c(&format!("{who} wants a rematch!"), w / 2., h / 2. - 30., 44., WHITE);
-                    text_c(&format!("Auto-declining in {}s", (p.vote_deadline - now).max(0.).ceil() as i32), w / 2., h / 2. + 4., 22., GRAY);
-                    if button("Accept", w / 2. - 150., h / 2. + 30., 140., 48., col(0x1fd97a, 1.)) { p.vote(true); }
-                    if button("Decline", w / 2. + 10., h / 2. + 30., 140., 48., GRAY) { p.vote(false); }
-                    if now > p.vote_deadline { p.vote(false); }
+                let vote_of = |i: usize, mv: Option<bool>| -> char { if i == me && mv.is_some() { if mv == Some(true) { 'y' } else { 'n' } } else { match votes.get(i).and_then(|x| x.as_str()) { Some("yes") => 'y', Some("no") => 'n', _ => ' ' } } };
+                let voting = p.my_vote.is_none();
+                let msg = if voting {
+                    let pi = votes.iter().position(|x| x == "yes").unwrap_or(0);
+                    format!("{} wants a rematch!", names.get(pi).cloned().unwrap_or_else(|| "Someone".into()))
+                } else { "Waiting for all players...".to_string() };
+                let bw = 320f32.min(w - 20.);
+                let lines = wrap_px(Face::Bold, &msg, 15., bw - 64.);
+                let msg_h = lines.len() as f32 * 18.;
+                let status_h = np as f32 * 20.4;
+                let bh = 28. + msg_h + 16. + if voting { 60. } else { 0. } + status_h + 16. + 16. + 28.;
+                let (bx, by0) = (w / 2. - bw / 2., h / 2. - bh / 2.);
+                draw_rectangle(0., 0., w, h, Color::new(0., 0., 0., 0.7));
+                rrect(bx, by0, bw, bh, 18., col(ui::CARD, 1.));
+                rrect_lines(bx, by0, bw, bh, 18., 1., Color::new(1., 1., 1., 0.12));
+                let mut y = by0 + 28.;
+                for l in &lines { spaced_c(Face::Bold, l, w / 2., y + 14., 15., 0., col(0xe8e8ff, 1.)); y += 18.; }
+                y += 16.;
+                let mv = p.my_vote;
+                let mut act: Option<bool> = None;
+                if voting {
+                    if button("Accept", w / 2. - 125., y, 120., 44., WHITE) { act = Some(true); }
+                    if button("Decline", w / 2. + 5., y, 120., 44., GRAY) { act = Some(false); }
+                    y += 60.;
                 }
+                for i in 0..np {
+                    let nw = ui::measure_face(Face::Mono, &names[i], 12.).width;
+                    let x0 = w / 2. - (nw + 5. + 13.) / 2.;
+                    draw_text(&names[i], x0, y + 14., 12., col(p.color(i), 1.));
+                    let (ix, iy, ic) = (x0 + nw + 5. + 6.5, y + 10., col(0x6060a0, 1.));
+                    match vote_of(i, mv) {
+                        'y' => { draw_line(ix - 4., iy, ix - 1., iy + 3., 1.5, ic); draw_line(ix - 1., iy + 3., ix + 4.5, iy - 3.5, 1.5, ic); }
+                        'n' => { draw_line(ix - 4., iy - 4., ix + 4., iy + 4., 1.5, ic); draw_line(ix + 4., iy - 4., ix - 4., iy + 4., 1.5, ic); }
+                        _ => mode_icon(0, ix, iy, ic),
+                    }
+                    y += 20.4;
+                }
+                y += 16.;
+                if voting {
+                    let secs = (p.vote_deadline - now).max(0.).ceil() as i32;
+                    let t = if secs > 0 { format!("Auto-declining in {secs}s") } else { "Declining...".to_string() };
+                    spaced_c(Face::Mono, &t, w / 2., y + 12., 11., 0.05, col(0xff3355, 0.6));
+                    if now > p.vote_deadline && act.is_none() { act = Some(false); }
+                }
+                if let Some(v) = act { p.vote(v); }
             }
+            game_toast(&p.toast.0, p.toast.1, now, w / 2., h);
             if let Some(n) = &net { for c in p.cmds.drain(..) { n.send(c); } }
         }
         if let Some(s) = next {
@@ -1788,6 +1937,23 @@ mod tests {
         }
         assert!(host.g.over && guest.g.over);
         assert_eq!(host.g.winner(), Some(0));
+    }
+
+    #[test]
+    fn rematch_overlay_shows_for_proposal_and_wait_but_not_after_a_player_left() {
+        let r = room(true);
+        let mut p = Play::new_online(&r, 1, "guest", false, 0.);
+        assert!(!p.rematch_ui()); // game still running
+        p.g.over = true;
+        assert!(!p.rematch_ui()); // nobody proposed
+        p.on_rematch(serde_json::json!({ "0": "yes" }), 0.);
+        assert!(p.rematch_ui()); // "X wants a rematch!" with Accept / Decline
+        p.vote(true);
+        assert!(p.rematch_ui()); // "Waiting for all players..."
+        p.left_during = true;
+        assert!(!p.rematch_ui()); // the web closes it when someone leaves
+        p.toggle_chat();
+        assert!(p.chat_open && p.chat_unread == 0 && p.chat_focus == "chat");
     }
 
     #[test]
