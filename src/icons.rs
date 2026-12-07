@@ -17,6 +17,9 @@ const SVG: [&str; 8] = [
     r#"<circle cx="12" cy="11.9" r="2"/><path d="M6.7 3.4c-.9 2.5 0 5.2 2.2 6.7C6.5 9 3.7 9.6 2 11.6"/><path d="m8.9 10.1 1.4.8"/><path d="M17.3 3.4c.9 2.5 0 5.2-2.2 6.7 2.4-1.2 5.2-.6 6.9 1.5"/><path d="m15.1 10.1-1.4.8"/><path d="M16.7 20.8c-2.6-.4-4.6-2.6-4.7-5.3-.2 2.6-2.1 4.8-4.7 5.2"/><path d="M12 13.9v1.6"/><path d="M13.5 5.4c-1-.2-2-.2-3 0"/><path d="M17 16.4c.7-.7 1.2-1.6 1.5-2.5"/><path d="M5.5 13.9c.3.9.8 1.8 1.5 2.5"/>"#,
 ];
 
+/// The web's .pc-crown (Lucide "crown", stroke 2): leader marker on the player card.
+const CROWN: &str = r#"<path d="M11.562 3.266a.5.5 0 0 1 .876 0L15.39 8.87a1 1 0 0 0 1.516.294L21.183 5.5a.5.5 0 0 1 .798.519l-2.834 10.246a1 1 0 0 1-.956.734H5.81a1 1 0 0 1-.957-.734L2.02 6.02a.5.5 0 0 1 .798-.519l4.276 3.664a1 1 0 0 0 1.516-.294z"/><path d="M5 21h14"/>"#;
+
 /// Value of an attribute like  name="..."  inside one tag.
 fn attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     let key = format!(" {name}=\"");
@@ -162,14 +165,22 @@ fn icons() -> &'static Vec<Vec<Poly>> {
 }
 
 /// Draw slot's icon centred at (cx, cy), `size` px square (the 24-unit viewBox), stroke 1.5 units, round caps.
-pub fn draw(slot: usize, cx: f32, cy: f32, size: f32, color: Color) {
+pub fn draw(slot: usize, cx: f32, cy: f32, size: f32, color: Color) { stroke(&icons()[slot % 8], cx, cy, size, color, 1.5); }
+
+/// The leader's crown, same vector as the web (stroke 2 units).
+pub fn draw_crown(cx: f32, cy: f32, size: f32, color: Color) {
+    static C: OnceLock<Vec<Poly>> = OnceLock::new();
+    stroke(C.get_or_init(|| parse_svg(CROWN)), cx, cy, size, color, 2.);
+}
+
+fn stroke(polys: &[Poly], cx: f32, cy: f32, size: f32, color: Color, units: f32) {
     let k = size / 24.;
     let (ox, oy) = (cx - size / 2., cy - size / 2.);
-    let thick = (1.5 * k).max(1.2);
+    let thick = (units * k).max(1.2);
     let glow = Color::new(color.r, color.g, color.b, color.a * 0.18);
     for pass in 0..2 {
         let (c, t) = if pass == 0 { (glow, thick * 2.6) } else { (color, thick) };
-        for poly in &icons()[slot % 8] {
+        for poly in polys {
             for w in poly.windows(2) {
                 draw_line(ox + w[0].0 * k, oy + w[0].1 * k, ox + w[1].0 * k, oy + w[1].1 * k, t, c);
             }
@@ -264,5 +275,18 @@ mod ascii {
             }
             println!("slot {slot}"); for r in g { println!("{}", r.iter().collect::<String>()); }
         }
+    }
+}
+
+#[cfg(test)]
+mod crown_tests {
+    use super::*;
+    #[test]
+    fn crown_svg_parses_into_an_outline_and_a_base_line() {
+        let polys = parse_svg(CROWN);
+        assert!(polys.len() >= 2 && polys[0].len() > 10, "outline has curve points");
+        assert_eq!(polys.last().unwrap().len(), 2, "the base is a plain line");
+        let (minx, maxx) = polys.iter().flatten().fold((99f32, -99f32), |a, p| (a.0.min(p.0), a.1.max(p.0)));
+        assert!(minx >= 1.5 && maxx <= 22.5, "stays inside the 24-unit viewBox: {minx}..{maxx}");
     }
 }

@@ -685,9 +685,10 @@ impl Play {
                 let ang = if st.low_gfx { 0. } else { t * std::f32::consts::TAU / if near { 1.6 } else { 4.0 } };
                 let (sn, cn) = ang.sin_cos();
                 // web renderCell: orb = clamp(floor(cell*0.26), 7, 17) px; the offsets are fixed px, only shrunk to fit a small cell
-                let osz = (cs * 0.26).floor().clamp(7., 17.);
+                let big = (cs / 68.).max(1.); // the web never draws a cell above 68 px, so only past that do orbs and offsets grow with it
+                let osz = (cs * 0.26).floor().max(7.).min(17. * big);
                 let raw = ORB_POS[(count as usize).min(3)];
-                let k = (((cs / 2. - osz / 2. - 2.).max(1.)) / raw.iter().map(|p| p.0.hypot(p.1)).fold(0.001, f32::max)).min(1.);
+                let k = (((cs / 2. - osz / 2. - 2.).max(1.)) / (raw.iter().map(|p| p.0.hypot(p.1)).fold(0.001, f32::max) * big)).min(1.) * big;
                 for (i, (dx, dy)) in raw.iter().enumerate() {
                     let (rx, ry) = (dx * cn - dy * sn, dx * sn + dy * cn);
                     let tt = now as f32 * 3.0 + (r * 7 + c * 3 + i) as f32; // the gentle drift every orb has
@@ -736,16 +737,22 @@ impl Play {
             if board.contains(vec2(mx, my)) && t.ability.targeting() != Targeting::Player {
                 let (hc, hr) = ((((mx - board.x) / cs) as usize).min(g.cols - 1), (((my - board.y) / cs) as usize).min(g.rows - 1));
                 if g.target_valid(t.ability, g.current, t.phase, hr, hc) {
-                    let mut area: Vec<(usize, usize)> = vec![(hr, hc)];
-                    match t.ability {
-                        Ability::CarpetBomb => area = (0..g.cols).map(|c| (hr, c)).collect(),
-                        Ability::TidalWave => area = (0..g.rows).map(|r| (r, hc)).collect(),
-                        Ability::Overgrowth => area = (0..9).map(|k| (hr as i32 + k / 3 - 1, hc as i32 + k % 3 - 1)).filter(|&(r, c)| r >= 0 && c >= 0 && (r as usize) < g.rows && (c as usize) < g.cols).map(|(r, c)| (r as usize, c as usize)).collect(),
-                        Ability::VoidRift | Ability::Corrode | Ability::Ember => area = (0..4).map(|k| (hr + k / 2, hc + k % 2)).filter(|&(r, c)| r < g.rows && c < g.cols).collect(),
-                        Ability::Permafrost => { area.extend(neighbors(g.rows, g.cols, hr, hc)); }
-                        _ => {}
+                    let hv = (hr, hc);
+                    let (area, hexc): (Vec<(usize, usize)>, u32) = match t.ability { // web .nr-*-preview colours; other abilities have no area preview
+                        Ability::CarpetBomb => ((0..g.cols).map(|c| (hr, c)).collect(), 0xff3355),
+                        Ability::TidalWave => ((0..g.rows).map(|r| (r, hc)).collect(), 0x2a7fff),
+                        Ability::Overgrowth => ((0..9).map(|k| (hr as i32 + k / 3 - 1, hc as i32 + k % 3 - 1)).filter(|&(r, c)| r >= 0 && c >= 0 && (r as usize) < g.rows && (c as usize) < g.cols).map(|(r, c)| (r as usize, c as usize)).collect(), 0x1fd97a),
+                        Ability::VoidRift | Ability::Corrode | Ability::Ember => {
+                            let hexc = match t.ability { Ability::VoidRift => 0xcc44ff, Ability::Corrode => 0xaaff33, _ => 0xff6633 };
+                            ((0..4).map(|k| (hv.0 + k / 2, hv.1 + k % 2)).filter(|&(r, c)| r < g.rows && c < g.cols).collect(), hexc)
+                        }
+                        _ => (vec![], 0),
+                    };
+                    for (r, c) in area {
+                        let (x, y) = (board.x + c as f32 * cs, board.y + r as f32 * cs);
+                        draw_rectangle(x, y, cs, cs, col(hexc, 0.18));
+                        draw_rectangle_lines(x + 1., y + 1., cs - 2., cs - 2., 2., col(hexc, 1.));
                     }
-                    for (r, c) in area { draw_rectangle(board.x + c as f32 * cs, board.y + r as f32 * cs, cs, cs, Color::new(1., 1., 1., 0.16)); }
                 }
             }
         }
@@ -763,7 +770,7 @@ impl Play {
                 let (sx, sy) = (board.x + (c as f32 + 0.5) * cs, board.y + (r as f32 + 0.5) * cs);
                 for (nr, nc) in neighbors(g.rows, g.cols, r, c) {
                     let (dx, dy) = (board.x + (nc as f32 + 0.5) * cs, board.y + (nr as f32 + 0.5) * cs);
-                    orb(sx + (dx - sx) * e, sy + (dy - sy) * e, (cs * 0.22).floor().clamp(6., 14.) / 2. * (1. + 0.25 * t), self.color(owner), 1.0, st); // web: 6-14 px, 1 -> 1.25
+                    orb(sx + (dx - sx) * e, sy + (dy - sy) * e, (cs * 0.22).floor().max(6.).min(14. * (cs / 68.).max(1.)) / 2. * (1. + 0.25 * t), self.color(owner), 1.0, st); // web: 6-14 px, 1 -> 1.25
                 }
             }
         }
@@ -787,10 +794,60 @@ fn pulse(t: f32, period: f32, offset: f32) -> f32 {
     0.5 - 0.5 * (std::f32::consts::TAU * (t - offset) / period).cos()
 }
 
+const GLOW_N: usize = 96;     // glow sprite is GLOW_N texels across ...
+const GLOW_HALF: f32 = 4.5;   // ... and covers +-4.5 orb diameters
+
+/// Alpha of the web's four stacked orb shadows, `0 0 .9/2/4/6.5 x size`, alphas ff/dd/99/55 (the first
+/// with 1 px spread). A CSS blur of b px is a gaussian of sigma b/2, so each shadow is the orb's disc
+/// blurred that much, and they composite one over the other.
+fn glow_alpha_map() -> Vec<f32> {
+    let n = GLOW_N;
+    let unit = 2. * GLOW_HALF / n as f32; // orb diameters per texel
+    let c = (n as f32 - 1.) / 2.;
+    let mut keep = vec![1f32; n * n];
+    for (blur, alpha, spread) in [(0.9f32, 1.0f32, 0.04f32), (2., 0.867, 0.), (4., 0.6, 0.), (6.5, 0.333, 0.)] {
+        let sigma = blur / 2. / unit; // in texels
+        let mut a: Vec<f32> = (0..n * n).map(|i| {
+            let (x, y) = ((i % n) as f32 - c, (i / n) as f32 - c);
+            (((0.5 + spread) - (x * x + y * y).sqrt() * unit) / unit + 0.5).clamp(0., 1.) // the disc, soft-edged by one texel
+        }).collect();
+        let k = ((3. * sigma).ceil() as i32).max(1);
+        let w: Vec<f32> = (-k..=k).map(|t| (-((t * t) as f32) / (2. * sigma * sigma)).exp()).collect();
+        let sum: f32 = w.iter().sum();
+        for horizontal in [true, false] { // separable blur
+            let mut out = vec![0f32; n * n];
+            for y in 0..n { for x in 0..n {
+                let mut acc = 0.;
+                for (j, wt) in w.iter().enumerate() {
+                    let o = j as i32 - k;
+                    let (xx, yy) = if horizontal { (x as i32 + o, y as i32) } else { (x as i32, y as i32 + o) };
+                    if xx >= 0 && yy >= 0 && (xx as usize) < n && (yy as usize) < n { acc += a[yy as usize * n + xx as usize] * wt; }
+                }
+                out[y * n + x] = acc / sum;
+            } }
+            a = out;
+        }
+        for i in 0..n * n { keep[i] *= 1. - alpha * a[i]; }
+    }
+    keep.iter().map(|k| 1. - k).collect()
+}
+
+thread_local! { static GLOW: std::cell::RefCell<Option<Texture2D>> = const { std::cell::RefCell::new(None) }; }
+
 fn orb(x: f32, y: f32, r: f32, hex: u32, a: f32, st: &Settings) {
     if st.skin == 0 && !st.low_gfx {
-        let sz = r * 2.; // the web's four layered shadows (0.9 / 2 / 4 / 6.5 x size), as stacked discs
-        for (d, al) in [(3.25, 0.035), (2.0, 0.07), (1.0, 0.14), (0.45, 0.28)] { draw_circle(x, y, r + sz * d, col(hex, al * a)); }
+        GLOW.with(|g| {
+            let mut g = g.borrow_mut();
+            let tex = g.get_or_insert_with(|| { // built once: a smooth radial sprite, tinted per orb
+                let mut bytes = Vec::with_capacity(GLOW_N * GLOW_N * 4);
+                for al in glow_alpha_map() { bytes.extend_from_slice(&[255, 255, 255, (al * 255.).round() as u8]); }
+                let t = Texture2D::from_rgba8(GLOW_N as u16, GLOW_N as u16, &bytes);
+                t.set_filter(FilterMode::Linear);
+                t
+            });
+            let side = r * 2. * GLOW_HALF * 2.;
+            draw_texture_ex(tex, x - side / 2., y - side / 2., col(hex, a), DrawTextureParams { dest_size: Some(vec2(side, side)), ..Default::default() });
+        });
     }
     draw_circle(x, y, r, col(hex, a));
 }
@@ -808,7 +865,15 @@ fn field(id: &'static str, label: &str, x: f32, y: f32, w: f32, buf: &mut String
     rrect(x, y, w, 40., 9., col(0x0a0a16, 1.));
     rrect_lines(x, y, w, 40., 9., 1.5, if on { col(0x9933ff, 0.8) } else { col(ui::BORDER, 1.) });
     let cursor = if on && (get_time() * 2.) as i64 % 2 == 0 { "|" } else { "" };
-    draw_text(&format!("{buf}{cursor}"), x + 12., y + 28., 26., WHITE);
+    let masked = label == "Password Required"; // the web's join password is type=password
+    let ph = match (id, label) { ("name", _) => "Enter a name…", ("code", _) => "ABC123", ("pw", "Password Required") => "Enter room password", ("pw", _) => "Leave blank for public room", _ => "" };
+    if buf.is_empty() { // shrink the placeholder to fit the box
+        let mut sz = 22u16;
+        while sz > 12 && measure_text(ph, None, sz, 1.).width > w - 24. { sz -= 1; }
+        draw_text(ph, x + 12., y + 28., sz as f32, col(DIM, 0.6));
+    }
+    let shown = if masked { "*".repeat(buf.chars().count()) } else { buf.clone() };
+    draw_text(&format!("{shown}{cursor}"), x + 12., y + 28., 26., WHITE);
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -1308,6 +1373,10 @@ async fn main() {
                         }
                     }
                 }
+                if is_key_pressed(KeyCode::Escape) && !show_settings {
+                    if u.stage == Stage::Waiting { n.send(Cmd::Leave { in_game: false, name: st.name.clone() }); }
+                    next = Some(Screen::Menu);
+                }
                 set_default_camera(); ui::set_mouse_dy(0.);
                 // toast (web .host-left-toast): red box low on the screen, fades in and out
                 if let Some((msg, t0, dur)) = &u.toast {
@@ -1398,9 +1467,8 @@ async fn main() {
                     }
                     spaced_c(Face::Mono, "ORBS", x, cy0 + 84., 10., 0.12, col(DIM, a));
                     if !dead && orbs_n > 0 && orbs_n == max_orbs {
-                        let (cx0, cy1) = (x0 + cw - 6., cy0 - 4.);
-                        draw_rectangle(cx0 - 9., cy1 + 4., 18., 4., col(0xffcc00, 1.));
-                        for k in 0..3 { let tx = cx0 - 9. + k as f32 * 9.; draw_triangle(vec2(tx - 4.5, cy1 + 4.), vec2(tx, cy1 - 6.), vec2(tx + 4.5, cy1 + 4.), col(0xffcc00, 1.)); }
+                        // web .pc-crown: the Lucide crown, 8 px above and 6 px past the card's top-right corner
+                        icons::draw_crown(x0 + cw + 6. - 9., cy0 - 8. + 9., 18., col(0xffcc00, 1.));
                     }
                     if let Some(&s) = p.clocks.get(i) {
                         let blink = if s < 10. && !dead { 0.55 + 0.45 * pulse(now as f32, 0.8, 0.) } else { 1. };
@@ -1859,6 +1927,17 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn orb_glow_is_a_soft_falloff_like_the_web_shadows() {
+        let m = glow_alpha_map();
+        let n = GLOW_N;
+        let at = |d: f32| { let px = (n as f32 - 1.) / 2. + d / (2. * GLOW_HALF / n as f32); m[(n / 2) * n + px.round() as usize] }; // d in orb diameters from the centre
+        assert!(at(0.6) > 0.25 && at(0.6) < 0.8, "bright rim just outside the orb: {}", at(0.6));
+        assert!(at(1.5) < at(0.6) && at(2.5) < at(1.5), "monotonic falloff");
+        assert!(at(2.5) < 0.04, "far field is faint, not a hard disc: {}", at(2.5));
+        assert!(m[0] < 0.01 && m[n - 1] < 0.01, "no visible square edge");
+    }
 
     #[test]
     fn screen_shake_is_a_short_fixed_burst_and_respects_the_setting() {
