@@ -16,16 +16,16 @@ use nr::{Ability, Flow, Target, Targeting, CHARS, METER_MAX};
 use online::{deadline_from, load_into, serialize, timers_from, TURN_SECS};
 use serde_json::Value;
 use sound::Sfx;
-use ui::{arrow_btn, blobs, button, card, col, draw_spaced, draw_text, glow, mode_icon, rrect, spaced_width, logo, measure_text, pill, rrect_lines, spaced_c, text_c, title, toggle, Face, DIM, TEXT};
+use ui::{mouse_position, arrow_btn, blobs, button, card, col, draw_spaced, draw_text, glow, mode_icon, rrect, spaced_width, logo, measure_text, pill, rrect_lines, spaced_c, text_c, title, toggle, Face, DIM, TEXT};
 use std::collections::VecDeque;
 use std::sync::mpsc::{channel, Receiver};
 
 // ---- settings, saved as key=value lines in settings.txt ----
 #[derive(Clone)]
-struct Settings { music: f32, sfx: f32, low_gfx: bool, shake: bool, skin: u8, colorblind: bool, name: String } // skin: 0 glow, 1 flat, 2 number
+struct Settings { music: f32, sfx: f32, low_gfx: bool, shake: bool, skin: u8, colorblind: bool, fullscreen: bool, name: String } // skin: 0 glow, 1 flat, 2 number
 impl Settings {
     fn load() -> Self {
-        let mut s = Settings { music: 0.5, sfx: 0.55, low_gfx: false, shake: true, skin: 0, colorblind: false, name: String::new() };
+        let mut s = Settings { music: 0.5, sfx: 0.55, low_gfx: false, shake: true, skin: 0, colorblind: false, fullscreen: true, name: String::new() };
         for l in std::fs::read_to_string("settings.txt").unwrap_or_default().lines() {
             if let Some((k, v)) = l.split_once('=') {
                 match k {
@@ -35,6 +35,7 @@ impl Settings {
                     "shake" => s.shake = v == "true",
                     "skin" => s.skin = v.parse().unwrap_or(0).min(2),
                     "colorblind" => s.colorblind = v == "true",
+                    "fullscreen" => s.fullscreen = v != "false",
                     "name" => s.name = v.trim().to_string(),
                     _ => {}
                 }
@@ -43,7 +44,7 @@ impl Settings {
         s
     }
     fn save(&self) {
-        let _ = std::fs::write("settings.txt", format!("music={}\nsfx={}\nlow_gfx={}\nshake={}\nskin={}\ncolorblind={}\nname={}\n", self.music, self.sfx, self.low_gfx, self.shake, self.skin, self.colorblind, self.name));
+        let _ = std::fs::write("settings.txt", format!("music={}\nsfx={}\nlow_gfx={}\nshake={}\nskin={}\ncolorblind={}\nfullscreen={}\nname={}\n", self.music, self.sfx, self.low_gfx, self.shake, self.skin, self.colorblind, self.fullscreen, self.name));
     }
 }
 
@@ -57,7 +58,7 @@ const ORB_POS: [&[(f32, f32)]; 4] = [&[], &[(0., 0.)], &[(-6., -4.), (6., 4.)], 
 
 fn conf() -> Conf {
     Conf {
-        window_title: "Chain Reaction".into(), window_width: 900, window_height: 820,
+        window_title: "Chain Reaction".into(), window_width: 900, window_height: 820, fullscreen: Settings::load().fullscreen,
         icon: Some(macroquad::miniquad::conf::Icon { small: *include_bytes!("../assets/icon16.rgba"), medium: *include_bytes!("../assets/icon32.rgba"), big: *include_bytes!("../assets/icon64.rgba") }),
         ..Default::default()
     }
@@ -791,11 +792,11 @@ fn field(id: &'static str, label: &str, x: f32, y: f32, w: f32, buf: &mut String
         for &c in typed { if buf.chars().count() < max { buf.push(if upper { c.to_ascii_uppercase() } else { c }); } }
         if is_key_pressed(KeyCode::Backspace) { buf.pop(); }
     }
-    draw_text(label, x, y - 8., 20., GRAY);
-    draw_rectangle(x, y, w, 40., col(0x12121f, 1.));
-    draw_rectangle_lines(x, y, w, 40., 2., if on { WHITE } else { GRAY });
+    draw_spaced(Face::Mono, &label.to_uppercase(), x, y - 10., 12., 0.2, col(DIM, 1.)); // web field-label
+    rrect(x, y, w, 40., 9., col(0x0a0a16, 1.));
+    rrect_lines(x, y, w, 40., 9., 1.5, if on { col(0x9933ff, 0.8) } else { col(ui::BORDER, 1.) });
     let cursor = if on && (get_time() * 2.) as i64 % 2 == 0 { "|" } else { "" };
-    draw_text(&format!("{buf}{cursor}"), x + 10., y + 28., 26., WHITE);
+    draw_text(&format!("{buf}{cursor}"), x + 12., y + 28., 26., WHITE);
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -805,7 +806,9 @@ struct OnlineUi {
     stage: Stage, focus: &'static str,
     code: String, pw: String, name: String,
     size: usize, players: usize, timed: u32, nuclear: bool,
-    status: String, busy: bool, need_pw: bool,
+    status: String, busy: bool, need_pw: bool, name_err: bool,
+    toast: Option<(String, f64, f64)>, // text, shown at, seconds
+    copied_at: f64,
     room: Value, room_code: String, slot: usize, host: bool,
 }
 impl OnlineUi {
@@ -813,7 +816,7 @@ impl OnlineUi {
         OnlineUi {
             stage: if name.is_empty() { Stage::Name } else { Stage::Menu }, focus: "",
             code: String::new(), pw: String::new(), name: name.to_string(), size: 8, players: 2, timed: 0, nuclear: false,
-            status: String::new(), busy: false, need_pw: false, room: Value::Null, room_code: String::new(), slot: 0, host: false,
+            status: String::new(), busy: false, need_pw: false, name_err: false, toast: None, copied_at: -10., room: Value::Null, room_code: String::new(), slot: 0, host: false,
         }
     }
 }
@@ -848,6 +851,7 @@ async fn main() {
     let mut music = Music::new();
     let mut sfx = Sfx::new(music.handle.clone(), st.sfx);
     let mut setup = Setup::fresh();
+    let mut exit_ask = false; // main-menu "Exit game?" confirm
     let mut card_pop: Vec<(i32, f64)> = vec![]; // per player: last shown orb count + when it changed (count pop)
     let mut combo_vis = (0u32, 0u32, -10f64, -10f64); // combo side display: number, colour, last bump, last seen
     let (mut leave_ask, mut ng_at): (bool, Option<f64>) = (false, None); // back/Esc confirm; two-tap New Game
@@ -866,7 +870,8 @@ async fn main() {
         let mut next: Option<Screen> = None;
         let mut typed: Vec<char> = vec![];
         while let Some(c) = get_char_pressed() { if !c.is_control() { typed.push(c); } }
-        ui::block_input(show_settings); // the panel sits on top; the screen under it keeps running but ignores input
+        if is_key_pressed(KeyCode::F11) { st.fullscreen = !st.fullscreen; set_fullscreen(st.fullscreen); st.save(); }
+        ui::block_input(show_settings || exit_ask); // the panel sits on top; the screen under it keeps running but ignores input
         if show_settings { typed.clear(); }
         wanted = match &screen { Screen::Game(p) if p.online.is_some() => "multiplayer", Screen::Game(_) => "singleplayer", _ => "menu" };
 
@@ -884,8 +889,17 @@ async fn main() {
                         }
                     }
                     (Evt::Err(msg), Screen::Game(p)) => { if p.notice.is_empty() || p.notice.starts_with("connection") { p.notice = msg; } }
-                    (Evt::Room(v), Screen::Online(u)) => { u.room = v; }
-                    (Evt::RoomGone, Screen::Online(u)) => { u.stage = Stage::Menu; u.status = "The host closed the room.".into(); }
+                    (Evt::Room(v), Screen::Online(u)) => {
+                        let named = |r: &Value| net::items(&r["slots"]).iter().map(|s| s["name"].as_str().map(String::from)).collect::<Vec<_>>();
+                        let (old, new) = (named(&u.room), named(&v));
+                        if u.stage == Stage::Waiting {
+                            for (i, nm) in old.iter().enumerate() {
+                                if let (Some(nm), None) = (nm, new.get(i).cloned().flatten()) { if i != u.slot { u.toast = Some((format!("{nm} left the room."), now, 3.5)); } }
+                            }
+                        }
+                        u.room = v;
+                    }
+                    (Evt::RoomGone, Screen::Online(u)) => { if u.stage == Stage::Waiting && !u.host { u.toast = Some(("Host left — the room has been closed.".into(), now, 4.)); } u.stage = Stage::Menu; u.status.clear(); }
                     (Evt::GameStart(room), Screen::Online(u)) => {
                         let p = Play::new_online(&room, u.slot, &n.uid, u.host, now);
                         next = Some(Screen::Game(Box::new(p)));
@@ -946,7 +960,7 @@ async fn main() {
                 for i in 0..8 {
                     let (bx, by) = (ix + gw * (i % 4) as f32 + gw / 2., y0 + 85. + 90. * (i / 4) as f32);
                     let m = setup.modes[i];
-                    let hv = (mouse_position().0 - bx).hypot(mouse_position().1 - by) < 30.;
+                    let hv = !exit_ask && (mouse_position().0 - bx).hypot(mouse_position().1 - by) < 30.;
                     let c = col(COLORS[i], 1.);
                     if m > 0 {
                         for k in 1..=4 { draw_circle(bx, by, 28. + k as f32 * 5., col(COLORS[i], 0.05)); }
@@ -1036,100 +1050,201 @@ async fn main() {
                     if net.is_none() { net = Some(Net::new()); }
                     next = Some(Screen::Online(Box::new(OnlineUi::new(&st.name))));
                 }
-                if ui::ghost_icon(2, "ROSTER", w / 2. - 70., y0 + 604., 100., 40.) { roster.open = true; }
-                if ui::ghost_icon(4, "", w / 2. + 38., y0 + 604., 40., 40.) { show_settings = true; }
+                if ui::ghost_icon(2, "ROSTER", w / 2. - 120., y0 + 604., 100., 40.) { roster.open = true; }
+                if ui::ghost_icon(4, "", w / 2. - 12., y0 + 604., 40., 40.) { show_settings = true; }
+                if ui::ghost_icon(16, "EXIT", w / 2. + 36., y0 + 604., 84., 40.) { exit_ask = true; }
+                if is_key_pressed(KeyCode::Escape) && !show_settings { exit_ask = !exit_ask; }
+                if exit_ask {
+                    ui::block_input(false);
+                    draw_rectangle(0., 0., w, h, Color::new(8. / 255., 8. / 255., 16. / 255., 0.8));
+                    let (mw, mh) = (380f32.min(w - 20.), 190.);
+                    let (mx, my) = (w / 2. - mw / 2., h / 2. - mh / 2.);
+                    glow(mx, my, mw, mh, 16., col(0xff3355, 0.12), 24.);
+                    rrect(mx, my, mw, mh, 16., col(ui::CARD, 1.));
+                    rrect_lines(mx, my, mw, mh, 16., 1.5, col(0xff3355, 0.4));
+                    spaced_c(Face::Bold, "EXIT GAME?", w / 2., my + 52., 24., 0.1, col(TEXT, 1.));
+                    text_c("Are you sure you want to quit?", w / 2., my + 86., 18., dim);
+                    if button("Exit", w / 2. - 150., my + 114., 140., 48., col(0xff3355, 1.)) { st.save(); std::process::exit(0); }
+                    if button("Stay", w / 2. + 10., my + 114., 140., 48., col(0x1fd97a, 1.)) { exit_ask = false; }
+                }
                 let tw = spaced_width(Face::Bold, "ONLINE MULTIPLAYER", (46. * 0.34f32).min(20.), 0.14);
                 mode_icon(3, w / 2. - tw / 2. - 18., oy + 23., col(0x2a7fff, 1.));
             }
             Screen::Online(u) => {
                 let n = net.as_ref().unwrap();
-                title("Online", w / 2., 100., 44.);
                 let cx = w / 2.;
-                let lines_y = 140.;
-                if !u.status.is_empty() { text_c(&u.status, cx, lines_y, 24., col(0xffcc00, 1.)); }
+                let slots = net::items(&u.room["slots"]);
+                let total = u.room["config"]["numPlayers"].as_u64().unwrap_or(2) as usize;
+                let filled = slots.iter().filter(|s| !s.is_null()).count();
+                let (head, sub) = match u.stage {
+                    Stage::Create => ("Create Room", "Configure Your Game"),
+                    Stage::Join => ("Join Room", "Enter a Code to Connect"),
+                    Stage::Waiting => ("Waiting Room", if filled >= total { "Room is full — host can start" } else { "Waiting for players…" }),
+                    _ => ("Online", "Online Multiplayer"),
+                };
+                // centre the whole lobby block vertically (layout below is authored from y = 62 down)
+                let bottom = match u.stage {
+                    Stage::Name => 404. + if u.name_err { 46. } else { 0. },
+                    Stage::Menu => 554.,
+                    Stage::Create => 632. + if u.timed > 0 { 42. } else { 0. },
+                    Stage::Join => if u.need_pw { 500. } else { 420. },
+                    Stage::Waiting => {
+                        let step = if total > 5 { 44. } else { 52. };
+                        let badges = (u.room["config"]["timedMode"] == true) as u8 + (u.room["config"]["nuclearMode"] == true) as u8;
+                        304. + total as f32 * step + 28. + 36. * badges as f32 + 6. + if u.host { 62. } else { 44. } + 44.
+                    }
+                };
+                let oy = ((h - (bottom - 62.)) / 2. - 62.).max(0.).round();
+                // macroquad flips y again for screen cameras, so a positive zoom.y is what keeps y pointing down
+                set_camera(&Camera2D { target: vec2(w / 2., h / 2. - oy), zoom: vec2(2. / w, 2. / h), ..Default::default() });
+                ui::set_mouse_dy(oy);
+                title(head, cx, 100., 44.);
+                spaced_c(Face::Mono, &sub.to_uppercase(), cx, 130., 13., 0.2, col(DIM, 1.));
+                if !u.status.is_empty() {
+                    if u.busy { text_c(&u.status, cx, 168., 18., col(DIM, 1.)); }
+                    else { // web .ol-error
+                        let bw = (w - 40.).min(460.);
+                        rrect(cx - bw / 2., 146., bw, 34., 7., col(0xff3355, 0.07));
+                        rrect_lines(cx - bw / 2., 146., bw, 34., 7., 1., col(0xff3355, 0.2));
+                        text_c(&u.status, cx, 169., 18., col(0xff3355, 1.));
+                    }
+                }
+                let flabel = |s: &str, y: f32| spaced_c(Face::Mono, &s.to_uppercase(), cx, y, 12., 0.2, col(DIM, 1.));
                 match u.stage {
                     Stage::Name => {
-                        field("name", "Your name", cx - 160., 230., 320., &mut u.name, &mut u.focus, &typed, 16, false);
+                        field("name", "Your Username", cx - 160., 230., 320., &mut u.name, &mut u.focus, &typed, 16, false);
                         if u.focus.is_empty() { u.focus = "name"; }
-                        if button("Continue", cx - 80., 300., 160., 48., col(0x1fd97a, 1.)) && !u.name.trim().is_empty() {
-                            st.name = u.name.trim().to_string(); st.save(); u.stage = Stage::Menu; u.status.clear();
+                        if button("Continue", cx - 80., 300., 160., 48., col(0x1fd97a, 1.)) {
+                            if u.name.trim().is_empty() { u.name_err = true; }
+                            else { st.name = u.name.trim().to_string(); st.save(); u.stage = Stage::Menu; u.status.clear(); u.name_err = false; }
                         }
-                        if button("Back", cx - 80., 360., 160., 44., GRAY) { next = Some(Screen::Menu); }
+                        let mut by = 360.;
+                        if u.name_err { // inline error, like the web
+                            rrect(cx - 160., by - 8., 320., 34., 7., col(0xff3355, 0.07)); rrect_lines(cx - 160., by - 8., 320., 34., 7., 1., col(0xff3355, 0.2));
+                            text_c("Please enter a username.", cx, by + 15., 18., col(0xff3355, 1.)); by += 46.;
+                        }
+                        if button("Back", cx - 80., by, 160., 44., GRAY) { next = Some(Screen::Menu); }
                     }
                     Stage::Menu => {
-                        text_c(&format!("Playing as {}", st.name), cx, 200., 26., GRAY);
-                        if button("Create room", cx - 130., 240., 260., 52., WHITE) { u.stage = Stage::Create; u.status.clear(); }
-                        if button("Join with code", cx - 130., 306., 260., 52., WHITE) { u.stage = Stage::Join; u.status.clear(); u.focus = "code"; u.need_pw = false; u.pw.clear(); }
-                        if button(if u.busy { "Searching…" } else { "Join random room" }, cx - 130., 372., 260., 52., WHITE) && !u.busy {
+                        text_c("Play with friends over the internet.", cx, 214., 18., col(DIM, 1.));
+                        text_c("Share a room code to connect.", cx, 236., 18., col(DIM, 1.));
+                        // "Playing as X [Change]"
+                        let (l1, l2) = (measure_text("Playing as ", None, 20, 1.).width, measure_text(&st.name, None, 20, 1.).width);
+                        let x0 = cx - (l1 + l2 + 12. + 70.) / 2.;
+                        draw_text("Playing as ", x0, 276., 20., col(DIM, 1.));
+                        draw_text(&st.name, x0 + l1, 276., 20., col(0xcc44ff, 1.));
+                        if button("Change", x0 + l1 + l2 + 12., 258., 70., 26., GRAY) { u.stage = Stage::Name; u.focus = "name"; u.name = st.name.clone(); }
+                        if button("Create room", cx - 130., 306., 260., 52., WHITE) { u.stage = Stage::Create; u.status.clear(); }
+                        if button("Join with code", cx - 130., 372., 260., 52., WHITE) { u.stage = Stage::Join; u.status.clear(); u.focus = "code"; u.need_pw = false; u.pw.clear(); }
+                        if button(if u.busy { "Searching…" } else { "Join random room" }, cx - 130., 438., 260., 52., WHITE) && !u.busy {
                             u.busy = true; u.status = "Searching for open rooms…".into();
                             n.send(Cmd::Random { name: st.name.clone() });
                         }
-                        if button("Change name", cx - 130., 438., 260., 44., GRAY) { u.stage = Stage::Name; u.focus = "name"; }
-                        if button("Back", cx - 130., 496., 260., 44., GRAY) { next = Some(Screen::Menu); }
+                        if button("Back", cx - 130., 510., 260., 44., GRAY) { next = Some(Screen::Menu); }
                     }
                     Stage::Create => {
-                        text_c("Grid", cx, 220., 26., WHITE);
-                        for (k, s) in (6..=10).enumerate() {
-                            if pill(&format!("{s}x{s}"), cx - 215. + k as f32 * 88., 235., 80., 40., u.size == s) { u.size = s; }
+                        flabel("Number of Players", 196.);
+                        for k in 0..7 { if pill(&format!("{}", k + 2), cx - 224. + k as f32 * 64., 208., 56., 40., u.players == k + 2) { u.players = k + 2; } }
+                        flabel("Grid Size", 276.);
+                        for (k, s) in (6..=10).enumerate() { if pill(&format!("{s}x{s}"), cx - 215. + k as f32 * 88., 288., 80., 40., u.size == s) { u.size = s; } }
+                        field("pw", "Room Password (optional)", cx - 160., 372., 320., &mut u.pw, &mut u.focus, &typed, 20, false);
+                        let mut y = 436.;
+                        mode_icon(0, cx - 150., y + 11., col(DIM, 1.)); draw_text("Timed Mode", cx - 134., y + 17., 20., col(TEXT, 1.));
+                        if toggle(cx + 120., y, u.timed > 0) { u.timed = if u.timed > 0 { 0 } else { 60 }; }
+                        if u.timed > 0 {
+                            y += 38.;
+                            draw_text("Time per player", cx - 134., y + 20., 14., col(DIM, 1.));
+                            for (k, secs) in [60u32, 180, 300].iter().enumerate() { // right-aligned, clear of the label
+                                if pill(&format!("{} min", secs / 60), cx + 160. - 3. * 56. + 4. + k as f32 * 56., y, 52., 30., u.timed == *secs) { u.timed = *secs; }
+                            }
+                            y += 4.;
                         }
-                        text_c("Players", cx, 320., 26., WHITE);
-                        for k in 0..7 {
-                            if pill(&format!("{}", k + 2), cx - 224. + k as f32 * 64., 335., 56., 40., u.players == k + 2) { u.players = k + 2; }
-                        }
-                        let t_label = match u.timed { 0 => "Timed mode: OFF".to_string(), s => format!("Timed mode: {} min each", s / 60) };
-                        if pill(&t_label, cx - 160., 392., 320., 40., u.timed > 0) {
-                            u.timed = match u.timed { 0 => 60, 60 => 180, 180 => 300, _ => 0 };
-                        }
-                        if button(if u.nuclear { "Nuclear Reaction: ON" } else { "Nuclear Reaction: OFF" }, cx - 160., 440., 320., 40., if u.nuclear { col(0xff6633, 1.) } else { GRAY }) { u.nuclear = !u.nuclear; }
-                        field("pw", "Password (optional)", cx - 160., 520., 320., &mut u.pw, &mut u.focus, &typed, 20, false);
-                        if button(if u.busy { "Creating…" } else { "Create" }, cx - 110., 584., 220., 52., col(0x1fd97a, 1.)) && !u.busy {
+                        y += 40.;
+                        mode_icon(2, cx - 150., y + 11., col(DIM, 1.)); draw_text("Nuclear Reaction", cx - 134., y + 17., 20., col(TEXT, 1.));
+                        if toggle(cx + 120., y, u.nuclear) { u.nuclear = !u.nuclear; }
+                        y += 50.;
+                        if button(if u.busy { "Creating…" } else { "Create Room" }, cx - 110., y, 220., 52., col(0x1fd97a, 1.)) && !u.busy {
                             u.busy = true;
                             n.send(Cmd::Create { rows: u.size, cols: u.size, players: u.players, timed: u.timed, nuclear: u.nuclear, name: st.name.clone(), password: u.pw.clone() });
                         }
-                        if button("Back", cx - 110., 646., 220., 44., GRAY) { u.stage = Stage::Menu; u.status.clear(); }
+                        if button("Back", cx - 110., y + 62., 220., 44., GRAY) { u.stage = Stage::Menu; u.status.clear(); }
                     }
                     Stage::Join => {
-                        field("code", "Room code", cx - 160., 230., 320., &mut u.code, &mut u.focus, &typed, 6, true);
-                        if u.need_pw { field("pw", "Room password", cx - 160., 310., 320., &mut u.pw, &mut u.focus, &typed, 20, false); }
-                        let jy = if u.need_pw { 380. } else { 310. };
-                        if button(if u.busy { "Joining…" } else { "Join" }, cx - 110., jy, 220., 52., col(0x1fd97a, 1.)) && !u.busy {
+                        field("code", "Room Code", cx - 160., 230., 320., &mut u.code, &mut u.focus, &typed, 6, true);
+                        if u.need_pw {
+                            mode_icon(14, cx - 150., 296., col(DIM, 1.));
+                            field("pw", "Password Required", cx - 160., 320., 320., &mut u.pw, &mut u.focus, &typed, 20, false);
+                        }
+                        let jy = if u.need_pw { 390. } else { 310. };
+                        if button(if u.busy { "Joining…" } else { "Join Room" }, cx - 110., jy, 220., 52., col(0x1fd97a, 1.)) && !u.busy {
                             u.busy = true;
                             n.send(Cmd::Join { code: u.code.clone(), password: u.pw.clone(), name: st.name.clone() });
                         }
                         if button("Back", cx - 110., jy + 66., 220., 44., GRAY) { u.stage = Stage::Menu; u.status.clear(); }
                     }
                     Stage::Waiting => {
-                        text_c("Room code", cx, 190., 24., GRAY);
-                        text_c(&u.room_code, cx, 245., 72., WHITE);
-                        let total = u.room["config"]["numPlayers"].as_u64().unwrap_or(2) as usize;
-                        let slots = net::items(&u.room["slots"]);
                         let mut prefix = 0;
                         while prefix < slots.len() && !slots[prefix].is_null() { prefix += 1; }
-                        let filled = slots.iter().filter(|s| !s.is_null()).count();
+                        // room code: click to copy
+                        flabel("Room code — share this with friends", 190.);
+                        let (bw, bx, by0) = ((w - 40.).min(380.), cx - (w - 40.).min(380.) / 2., 202.);
+                        let hov = { let (mx, my) = mouse_position(); mx >= bx && mx <= bx + bw && my >= by0 && my <= by0 + 60. };
+                        rrect(bx, by0, bw, 60., 9., col(0x090918, 1.));
+                        rrect_lines(bx, by0, bw, 60., 9., 1.5, if hov { col(0x2a7fff, 0.8) } else { col(0x2a7fff, 0.27) });
+                        draw_spaced(Face::Black, &u.room_code, bx + 20., by0 + 40., 32., 0.3, WHITE);
+                        if u.room["hasPassword"] == true { mode_icon(14, bx + 20. + spaced_width(Face::Black, &u.room_code, 32., 0.3) + 18., by0 + 28., col(DIM, 1.)); }
+                        let copied = now - u.copied_at < 1.5;
+                        let ct = if copied { "COPIED!" } else { "COPY" };
+                        draw_spaced(Face::Mono, ct, bx + bw - 20. - spaced_width(Face::Mono, ct, 11., 0.18), by0 + 35., 11., 0.18, if hov || copied { col(0x2a7fff, 1.) } else { col(DIM, 1.) });
+                        if hov && is_mouse_button_pressed(MouseButton::Left) { macroquad::miniquad::window::clipboard_set(&u.room_code); u.copied_at = now; }
+                        // player list
+                        flabel("Players", 290.);
+                        let step = if total > 5 { 44. } else { 52. };
+                        let (rx, rw, rh) = (cx - 190., 380f32.min(w - 20.), step - 8.);
                         for i in 0..total {
-                            let y = 300. + i as f32 * 40.;
-                            match slots.get(i).filter(|s| !s.is_null()) {
-                                Some(s) => {
-                                    let c = s["color"].as_str().map(hex_color).unwrap_or(WHITE);
-                                    draw_circle(cx - 150., y, 12., c);
-                                    let mine = i == u.slot;
-                                    draw_text(&format!("{}{}", s["name"].as_str().unwrap_or("?"), if mine { "  (you)" } else { "" }), cx - 125., y + 8., 26., c);
-                                    if mine && button("colour", cx + 90., y - 18., 80., 36., c) { n.send(Cmd::CycleColor); }
-                                }
-                                None => { draw_circle_lines(cx - 150., y, 12., 2., GRAY); draw_text("waiting…", cx - 125., y + 8., 26., GRAY); }
+                            let y = 304. + i as f32 * step;
+                            let slot = slots.get(i).filter(|s| !s.is_null());
+                            let mine = slot.is_some() && i == u.slot;
+                            let sc = slot.and_then(|s| s["color"].as_str()).map(hex_color).unwrap_or(col(DIM, 1.));
+                            rrect(rx, y, rw, rh, 8., if slot.is_some() { Color::new(0.035 + sc.r * 0.07, 0.035 + sc.g * 0.07, 0.078 + sc.b * 0.07, 1.) } else { col(0x090914, 1.) });
+                            rrect_lines(rx, y, rw, rh, 8., 1.5, if slot.is_some() { sc } else { col(ui::BORDER, 1.) });
+                            let (dx, dy) = (rx + 24., y + rh / 2.);
+                            if slot.is_some() { draw_circle(dx, dy, 11., Color::new(sc.r, sc.g, sc.b, 0.18)); draw_circle(dx, dy, 6., sc); } else { draw_circle_lines(dx, dy, 6., 2., col(DIM, 1.)); }
+                            let nm = slot.and_then(|s| s["name"].as_str()).map(String::from).unwrap_or_else(|| NAMES[i].to_string());
+                            let suffix = if mine { "" } else if slot.is_some() { " — joined" } else { " — waiting…" };
+                            draw_text(&format!("{nm}{suffix}"), rx + 44., dy + 7., 22., if slot.is_some() { sc } else { col(DIM, 1.) });
+                            if mine {
+                                let bcx = rx + rw - 24.; // colour button
+                                let (mx, my) = mouse_position();
+                                let over = (mx - bcx).hypot(my - dy) < 12.;
+                                let r = if over { 11. } else { 9. };
+                                draw_circle(bcx, dy, r + 3., Color::new(sc.r, sc.g, sc.b, 0.3));
+                                draw_circle(bcx, dy, r, sc); draw_circle_lines(bcx, dy, r, 2., Color::new(1., 1., 1., 0.33));
+                                if over && is_mouse_button_pressed(MouseButton::Left) { n.send(Cmd::CycleColor); }
+                                let tw = spaced_width(Face::Bold, "YOU", 9., 0.14) + 12.;
+                                let tx = bcx - 20. - tw;
+                                rrect(tx, dy - 9., tw, 18., 4., col(0x2a7fff, 0.1)); rrect_lines(tx, dy - 9., tw, 18., 4., 1., col(0x2a7fff, 0.27));
+                                draw_spaced(Face::Bold, "YOU", tx + 6., dy + 3., 9., 0.14, col(0x2a7fff, 1.));
                             }
                         }
-                        let by = 320. + total as f32 * 40.;
-                        text_c(&format!("{filled} / {total} players joined"), cx, by, 24., GRAY);
-                        if u.room["config"]["nuclearMode"] == true {
-                            text_c("Nuclear Reaction mode", cx, by + 44., 20., col(0xff6633, 1.));
-                        }
+                        let mut y = 304. + total as f32 * step + 14.;
+                        spaced_c(Face::Bold, &format!("{filled} / {total} players joined").to_uppercase(), cx, y, 11., 0.18, col(DIM, 1.));
+                        y += 14.;
+                        let badge = |icon: u8, s: &str, hex: u32, y: f32| { // timed / nuclear pills
+                            let bw = spaced_width(Face::Mono, s, 14., 0.04) + 50.;
+                            rrect(cx - bw / 2., y, bw, 28., 14., col(hex, if hex == 0xffcc00 { 0.12 } else { 0.08 }));
+                            rrect_lines(cx - bw / 2., y, bw, 28., 14., 1., col(hex, 0.35));
+                            mode_icon(icon, cx - bw / 2. + 18., y + 14., col(hex, 1.));
+                            draw_spaced(Face::Mono, s, cx - bw / 2. + 32., y + 19., 14., 0.04, col(hex, 1.));
+                        };
                         if u.room["config"]["timedMode"] == true {
-                            text_c(&format!("Timed mode: {} min per player", u.room["config"]["timedSeconds"].as_u64().unwrap_or(60) / 60), cx, by + 24., 20., col(0xffcc00, 1.));
+                            badge(0, &format!("Timed Mode · {} min per player", u.room["config"]["timedSeconds"].as_u64().unwrap_or(60) / 60), 0xffcc00, y); y += 36.;
                         }
+                        if u.room["config"]["nuclearMode"] == true { badge(2, "Nuclear Reaction Mode", 0xcc44ff, y); y += 36.; }
+                        y += 6.;
                         if u.host {
                             let ok = filled >= 2 && prefix == filled;
-                            if button(if ok { "START" } else if filled >= 2 { "Empty seat in the middle" } else { "Waiting for players" }, cx - 130., by + 56., 260., 52., if ok { col(0x1fd97a, 1.) } else { GRAY }) && ok {
+                            if button(if ok { "Start Game" } else if filled >= 2 { "Empty seat in the middle" } else { "Waiting for players" }, cx - 130., y, 260., 52., if ok { col(0x1fd97a, 1.) } else { GRAY }) && ok {
                                 let timers = if u.room["config"]["timedMode"] == true { vec![u.room["config"]["timedSeconds"].as_f64().unwrap_or(60.); filled] } else { vec![] };
                                 let mut g = Game::new(u.room["config"]["rows"].as_u64().unwrap_or(8) as usize, u.room["config"]["cols"].as_u64().unwrap_or(8) as usize, filled);
                                 if u.room["config"]["nuclearMode"] == true {
@@ -1139,13 +1254,28 @@ async fn main() {
                                 let colors = (0..filled).map(|i| slots[i]["color"].as_str().unwrap_or(PALETTE[i]).to_string()).collect();
                                 n.send(Cmd::Start { count: filled, names, colors, state: serialize(&g, 1, &n.uid, None, &timers, None) });
                             }
+                            y += 62.;
                         } else {
-                            text_c("Waiting for the host to start…", cx, by + 76., 24., GRAY);
+                            text_c("Waiting for host to start the game…", cx, y + 20., 18., col(DIM, 1.)); y += 44.;
                         }
-                        if button("Leave", cx - 80., by + 126., 160., 44., GRAY) {
+                        if button("Leave Room", cx - 80., y, 160., 44., GRAY) {
                             n.send(Cmd::Leave { in_game: false, name: st.name.clone() });
                             u.stage = Stage::Menu; u.status.clear();
                         }
+                    }
+                }
+                set_default_camera(); ui::set_mouse_dy(0.);
+                // toast (web .host-left-toast): red box low on the screen, fades in and out
+                if let Some((msg, t0, dur)) = &u.toast {
+                    let age = (now - t0) as f32;
+                    if age < *dur as f32 {
+                        let a = (age / 0.25).min(1.).min(((*dur as f32 - age) / 0.25).max(0.));
+                        let tw = measure_text(msg, None, 18, 1.).width + 44.;
+                        let (tx, ty) = (cx - tw / 2., h - 100. + (1. - a) * 14.);
+                        glow(tx, ty, tw, 40., 8., col(0xff3355, 0.2 * a), 14.);
+                        rrect(tx, ty, tw, 40., 8., col(0x0f0f1e, a));
+                        rrect_lines(tx, ty, tw, 40., 8., 1., col(0xff3355, 0.47 * a));
+                        text_c(msg, cx, ty + 26., 18., col(0xff3355, a));
                     }
                 }
             }
@@ -1539,13 +1669,13 @@ async fn main() {
         }
         if let Some(s) = next {
             if matches!(screen, Screen::Game(_)) && matches!(s, Screen::Menu) { setup = Setup::fresh(); } // Exit goes to a clean setup, like the web's goSetup
-            leave_ask = false; ng_at = None; card_pop.clear(); combo_vis = (0, 0, -10., -10.);
+            leave_ask = false; exit_ask = false; ng_at = None; card_pop.clear(); combo_vis = (0, 0, -10., -10.);
             screen = s;
         }
         ui::block_input(false);
         settings_t = (settings_t + (if show_settings { 1. } else { -1. }) * dt as f32 / 0.18).clamp(0., 1.);
         if settings_t > 0. {
-            let (pw, ph) = (460f32.min(w - 20.), 440f32);
+            let (pw, ph) = (460f32.min(w - 20.), 486f32);
             let (px, py) = (w / 2. - pw / 2., ((h - ph) / 2.).max(10.) + (1. - settings_t) * 24.);
             draw_rectangle(0., 0., w, h, Color::new(0., 0., 0., 0.55 * settings_t));
             card(px, py, pw, ph);
@@ -1559,6 +1689,7 @@ async fn main() {
             name(5, "Music Volume", y); st.music = ui::slider_at(rx - 190., y - 6., 140., st.music); y += 46.;
             name(6, "SFX Volume", y); st.sfx = ui::slider_at(rx - 190., y - 6., 140., st.sfx); sfx.vol = st.sfx; y += 52.;
             label("Graphics", y); y += 38.;
+            name(15, "Fullscreen", y); if toggle(rx - 40., y - 17., st.fullscreen) { st.fullscreen = !st.fullscreen; set_fullscreen(st.fullscreen); } y += 46.;
             name(7, "Low Graphics", y); if toggle(rx - 40., y - 17., st.low_gfx) { st.low_gfx = !st.low_gfx; } y += 46.;
             name(8, "Screen Shake", y); if toggle(rx - 40., y - 17., st.shake) { st.shake = !st.shake; } y += 46.;
             name(9, "Orb Style", y);

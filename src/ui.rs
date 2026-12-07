@@ -120,6 +120,11 @@ pub fn glow(x: f32, y: f32, w: f32, h: f32, r: f32, c: Color, reach: f32) {
         rrect_lines(x - g, y - g, w + 2. * g, h + 2. * g, r + g, 2., Color::new(c.r, c.g, c.b, c.a * 0.5 * (1. - k as f32 / 6.)));
     }
 }
+thread_local! { static MOUSE_DY: std::cell::Cell<f32> = const { std::cell::Cell::new(0.) }; }
+/// Screens drawn under a vertical camera shift (the centred lobby) tell the widgets, so hit-tests still line up.
+pub fn set_mouse_dy(dy: f32) { MOUSE_DY.with(|c| c.set(dy)); }
+/// Shadows macroquad's: the mouse position in the (possibly shifted) layout space.
+pub fn mouse_position() -> (f32, f32) { let (x, y) = macroquad::prelude::mouse_position(); (x, y - MOUSE_DY.with(|c| c.get())) }
 thread_local! { static BLOCKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 /// While an overlay is open, widgets drawn underneath ignore hover and clicks.
 pub fn block_input(b: bool) { BLOCKED.with(|c| c.set(b)); }
@@ -204,7 +209,7 @@ pub fn blobs(now: f64, w: f32, h: f32) {
     }
 }
 
-/// Small line icons: 0 clock, 1 grid, 2 bolt, 3 globe, 5 note, 6 speaker, 7 monitor, 8 shake, 9 orb, 10 eye, 11 undo, 12 activity, 13 star; anything else is the gear.
+/// Small line icons: 0 clock, 1 grid, 2 bolt, 3 globe, 5 note, 6 speaker, 7 monitor, 8 shake, 9 orb, 10 eye, 11 undo, 12 activity, 13 star, 14 padlock, 15 expand, 16 power; anything else is the gear.
 pub fn mode_icon(kind: u8, cx: f32, cy: f32, c: Color) {
     let t = 1.5;
     match kind {
@@ -241,6 +246,21 @@ pub fn mode_icon(kind: u8, cx: f32, cy: f32, c: Color) {
         13 => { // star
             let pt = |i: usize| { let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.; let r = if i % 2 == 0 { 7. } else { 3. }; (cx + r * a.cos(), cy + r * a.sin()) };
             for i in 0..10 { let (a, b) = (pt(i), pt((i + 1) % 10)); draw_line(a.0, a.1, b.0, b.1, t, c); }
+        }
+        14 => { // padlock
+            draw_rectangle_lines(cx - 5., cy - 1., 10., 8., t, c);
+            draw_line(cx - 3., cy - 1., cx - 3., cy - 4., t, c); draw_line(cx + 3., cy - 1., cx + 3., cy - 4., t, c); draw_line(cx - 3., cy - 5., cx + 3., cy - 5., t, c);
+        }
+        15 => { // expand: four corner brackets
+            for (sx, sy) in [(-1f32, -1f32), (1., -1.), (-1., 1.), (1., 1.)] {
+                draw_line(cx + sx * 7., cy + sy * 7., cx + sx * 3., cy + sy * 7., t, c);
+                draw_line(cx + sx * 7., cy + sy * 7., cx + sx * 7., cy + sy * 3., t, c);
+            }
+        }
+        16 => { // power
+            draw_line(cx, cy - 7., cx, cy - 1., t, c);
+            let pt = |d: f32| { let a = d.to_radians(); (cx + 6. * a.sin(), cy + 1. - 6. * a.cos()) };
+            for k in 0..9 { let (a, b) = (pt(40. + k as f32 * 35.), pt(40. + (k + 1) as f32 * 35.)); draw_line(a.0, a.1, b.0, b.1, t, c); }
         }
         _ => { // gear
             draw_circle_lines(cx, cy, 2.5, t, c); draw_circle_lines(cx, cy, 6., t, c);
