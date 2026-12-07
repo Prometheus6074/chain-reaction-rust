@@ -199,11 +199,99 @@ struct Play {
     low: bool,                       // low graphics: skip the elimination animation
     shake: Option<(f64, bool)>,      // screen shake start time, large?
     flashes: Vec<(usize, f64, u32)>, // cell index, start time, colour: ability impact rings
+    fx: Vec<Fx>, // abilities with their own web animation (Carpet Bomb, Tidal Wave, Airstrike)
     pops: Vec<(usize, f64, u32)>,    // exploding cells: brightness flash + ripple (as in the web version)
     pings: Vec<(usize, f64)>,        // cells that just received orbs: faint white flash
     seq: i64,
     deadline: f64,
     notice: String,
+}
+
+/// Ability visuals ported from the web. kind: 0 Carpet Bomb (row r), 1 Tidal Wave (column c), 2 Airstrike (cell r, c).
+struct Fx { kind: u8, t0: f64, color: u32, r: usize, c: usize }
+
+fn ease_out(t: f32) -> f32 { 1. - (1. - t.clamp(0., 1.)).powi(2) }
+
+/// Axis-aligned line clipped to (x0, y0, x1, y1), like the web's canvas edge.
+fn clip_line(b: (f32, f32, f32, f32), x1: f32, y1: f32, x2: f32, y2: f32, th: f32, c: Color) {
+    if x1.max(x2) < b.0 || x1.min(x2) > b.2 || y1.max(y2) < b.1 || y1.min(y2) > b.3 { return; }
+    draw_line(x1.clamp(b.0, b.2), y1.clamp(b.1, b.3), x2.clamp(b.0, b.2), y2.clamp(b.1, b.3), th, c);
+}
+
+impl Fx {
+    /// The cell background flash (web .nr-row-flash, .nr-col-flash, .nr-airstrike-target): colour and alpha for cell (r, c), if any.
+    fn tint(&self, r: usize, c: usize, now: f64) -> Option<(u32, f32)> {
+        let age = (now - self.t0) as f32;
+        if self.kind < 2 {
+            let (hit, i, hex) = if self.kind == 0 { (r == self.r, c, 0xff3355) } else { (c == self.c, r, 0x2a7fff) };
+            let t = (age - i as f32 * 0.03) / 0.55; // each cell starts 30 ms after the last
+            return if hit && (0. ..1.).contains(&t) { Some((hex, 0.55 * (1. - ease_out(t)))) } else { None };
+        }
+        let t = age / 0.6;
+        if (r, c) != (self.r, self.c) || !(0. ..1.).contains(&t) { return None; }
+        Some((0xff3355, if t < 0.6 { 0.4 - 0.3 * ease_out(t / 0.6) } else { 0.1 * (1. - ease_out((t - 0.6) / 0.4)) }))
+    }
+
+    /// Canvas overlay (web nrCanvasAnim) and the Airstrike outline. `lines` is off in low graphics, where the web skips the canvas.
+    fn draw(&self, now: f64, board: Rect, cs: f32, lines: bool) {
+        let age = (now - self.t0) as f32;
+        let big = (cs / 68.).max(1.);
+        let b = (board.x - 8., board.y - 8., board.x + board.w + 8., board.y + board.h + 8.); // the web canvas covers the grid container
+        let pc = |a: f32| col(self.color, a.clamp(0., 1.));
+        let (cx, cy) = (board.x + (self.c as f32 + 0.5) * cs, board.y + (self.r as f32 + 0.5) * cs);
+        match self.kind {
+            0 if lines => {
+                let p = age / 0.48;
+                if p >= 1. { return; }
+                let (x0, x1) = (board.x, board.x + board.w);
+                let sx = x0 + (x1 - x0) * (p * 1.6).min(1.);
+                let a = (1. - p * 1.1).max(0.);
+                draw_line(x0, cy, sx, cy, 2.5 * big, pc(a));
+                draw_line((sx - cs * 0.6).max(x0), cy, sx, cy, 4. * big, pc(a * 1.4)); // bright leading tip
+            }
+            1 if lines => {
+                let p = age / 0.55;
+                if p >= 1. { return; }
+                let (w, a) = (b.2 - b.0, (1. - p * 1.1).max(0.));
+                for i in 0..3 {
+                    let p2 = (p - i as f32 * 0.12).max(0.);
+                    for x in [cx - w * p2 * 0.9, cx + w * p2 * 0.9] {
+                        if x >= b.0 && x <= b.2 { draw_line(x, b.1, x, b.3, (2. - i as f32 * 0.5) * big, pc(a * (1. - i as f32 * 0.28))); }
+                    }
+                }
+            }
+            2 => {
+                let t = age / 0.6; // CSS outline: 2 px red, offset -2 -> 6 over the first 60 %, then back towards 0 and gone halfway
+                if t < 0.8 {
+                    let off = if t < 0.6 { -2. + 8. * ease_out(t / 0.6) } else { 6. * (1. - ease_out((t - 0.6) / 0.4)) };
+                    let d = off + 1.;
+                    let (gx, gy, gs) = (cx - cs / 2. + 1., cy - cs / 2. + 1., cs - 2.);
+                    rrect_lines(gx - d, gy - d, gs + 2. * d, gs + 2. * d, 5. + d.max(0.), 2., col(0xff3355, 1.));
+                }
+                let p = age / 0.55;
+                if !lines || p >= 1. { return; }
+                let (w, a) = (cs, (1. - p * 1.1).max(0.));
+                let (arm, gap, tk) = (w * (2.8 - p * 2.3), w * 0.22, w * 0.35);
+                for (x1, y1, x2, y2) in [(cx - arm - gap, cy, cx - gap, cy), (cx + gap, cy, cx + arm + gap, cy), (cx, cy - arm - gap, cx, cy - gap), (cx, cy + gap, cx, cy + arm + gap)] {
+                    clip_line(b, x1, y1, x2, y2, 2.5 * big, pc(a));
+                }
+                for (kx, ky, sx, sy) in [(cx - gap, cy - gap, -1., -1.), (cx + gap, cy - gap, 1., -1.), (cx - gap, cy + gap, -1., 1.), (cx + gap, cy + gap, 1., 1.)] {
+                    clip_line(b, kx, ky - sy * tk * 0.5, kx, ky, 2. * big, pc(a));
+                    clip_line(b, kx, ky, kx + sx * tk * 0.5, ky, 2. * big, pc(a));
+                }
+                if p > 0.5 {
+                    let rp = (p - 0.5) / 0.5;
+                    let rad = w * 0.4 + w * 1.2 * rp;
+                    let pt = |k: usize| { let an = k as f32 / 48. * std::f32::consts::TAU; (cx + rad * an.cos(), cy + rad * an.sin()) };
+                    for k in 0..48 {
+                        let ((x1, y1), (x2, y2)) = (pt(k), pt(k + 1));
+                        if [x1, x2].iter().all(|x| *x >= b.0 && *x <= b.2) && [y1, y2].iter().all(|y| *y >= b.1 && *y <= b.3) { draw_line(x1, y1, x2, y2, 2.5 * big, pc(a * (1. - rp))); }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 struct OnlineCtx { me: usize, uid: String, host: bool, names: Vec<String> }
@@ -220,7 +308,7 @@ impl Play {
             online: None, inbox: VecDeque::new(), discs: VecDeque::new(), remote_final: None, mine: false,
             last_move: None, pending_ability: None, cmds: vec![], seq: 0, deadline: 0., notice: String::new(),
             elim_push: false, chat: vec![], chat_open: false, chat_unread: 0, chat_input: String::new(), chat_focus: "", chat_scroll: 0., chat_fs: 11.,
-            rematch: Value::Null, my_vote: None, vote_deadline: 0., left_during: false, toast: (String::new(), 0.), block: None, start_clock: 0., leave: false, after: After::Move, ambient: (0, 0., -10.), sandbox: false, gain: None, gain_commit: None, orbs_before: 0, targeting: None, flashes: vec![], won_at: -1., born: -1., left_side: None, low: false, shake: None, pops: vec![], pings: vec![],
+            rematch: Value::Null, my_vote: None, vote_deadline: 0., left_during: false, toast: (String::new(), 0.), block: None, start_clock: 0., leave: false, after: After::Move, ambient: (0, 0., -10.), sandbox: false, gain: None, gain_commit: None, orbs_before: 0, targeting: None, flashes: vec![], fx: vec![], won_at: -1., born: -1., left_side: None, low: false, shake: None, pops: vec![], pings: vec![],
             clocks: if s.timed > 0 { vec![s.timed as f64; s.order.len()] } else { vec![] },
         }
     }
@@ -249,7 +337,7 @@ impl Play {
             last_move: None, pending_ability: None, cmds: vec![], seq: room["state"]["moveSeq"].as_i64().unwrap_or(1),
             deadline: deadline_from(&room["state"], now), notice: String::new(),
             elim_push: false, chat, chat_open: false, chat_unread: 0, chat_input: String::new(), chat_focus: "", chat_scroll: 0., chat_fs: 11.,
-            rematch: Value::Null, my_vote: None, vote_deadline: 0., left_during: false, toast: (String::new(), 0.), block: None, start_clock, leave: false, after: After::Move, ambient: (0, 0., -10.), sandbox: false, gain: None, gain_commit: None, orbs_before: 0, targeting: None, flashes: vec![], won_at: -1., born: -1., left_side: None, low: false, shake: None, pops: vec![], pings: vec![],
+            rematch: Value::Null, my_vote: None, vote_deadline: 0., left_during: false, toast: (String::new(), 0.), block: None, start_clock, leave: false, after: After::Move, ambient: (0, 0., -10.), sandbox: false, gain: None, gain_commit: None, orbs_before: 0, targeting: None, flashes: vec![], fx: vec![], won_at: -1., born: -1., left_side: None, low: false, shake: None, pops: vec![], pings: vec![],
         }
     }
     fn color(&self, p: usize) -> u32 { COLORS[self.players[p]] }
@@ -394,14 +482,23 @@ impl Play {
         else { self.targeting = Some(Tgt { ability: a, phase: 1, first: None }); }
     }
 
+    /// Starts the web's dedicated animation for abilities that have one here; false = use the generic impact ring.
+    fn add_fx(&mut self, a: Ability, cell: Option<(usize, usize)>, color: u32, now: f64) -> bool {
+        let (kind, Some((r, c))) = (match a { Ability::CarpetBomb => 0, Ability::TidalWave => 1, Ability::Airstrike => 2, _ => return false }, cell) else { return false };
+        self.fx.push(Fx { kind, t0: now, color, r, c });
+        true
+    }
+
     fn run_ability(&mut self, a: Ability, t: Target, now: f64, sfx: &mut Sfx) {
         let before = self.g.grid.clone();
         let cur = self.g.current;
         let Ok(flow) = self.g.activate(a, t) else { return };
         sfx.ability(a);
         let c = COLORS[self.players[cur]];
-        for (i, (b, a2)) in before.iter().zip(self.g.grid.iter()).enumerate() { if b != a2 { self.flashes.push((i, now, c)); } }
-        if let Some((r, cc)) = t.cell { self.flashes.push((r * self.g.cols + cc, now, c)); }
+        if !self.add_fx(a, t.cell, c, now) {
+            for (i, (b, a2)) in before.iter().zip(self.g.grid.iter()).enumerate() { if b != a2 { self.flashes.push((i, now, c)); } }
+            if let Some((r, cc)) = t.cell { self.flashes.push((r * self.g.cols + cc, now, c)); }
+        }
         self.orbs_before = self.g.orbs[cur];
         self.mine = self.online.is_some();
         self.last_move = None; // abilities are sent as state updates tagged with pendingAbility, not as moves
@@ -445,6 +542,7 @@ impl Play {
     fn update(&mut self, now: f64, dt: f64, board: Rect, sfx: &mut Sfx) {
         if self.sandbox { if let Some(nr) = &mut self.g.nr { for m in nr.meter.iter_mut() { *m = METER_MAX; } } }
         self.flashes.retain(|f| now - f.1 < 0.7);
+        self.fx.retain(|f| now - f.t0 < 1.0);
         self.pops.retain(|f| now - f.1 < 0.4);
         self.pings.retain(|f| now - f.1 < 0.25);
         if self.g.over && !self.won_sfx && matches!(self.phase, Phase::Idle) { self.won_sfx = true; sfx.win(); }
@@ -467,9 +565,11 @@ impl Play {
                             if let Some(pi) = d["pendingAbility"]["playerIdx"].as_u64() {
                                 if let Some(a) = nr::Ability::from_id(d["pendingAbility"]["abilId"].as_str().unwrap_or("")) { sfx.ability(a); }
                                 let c = COLORS[self.players[(pi as usize).min(self.players.len() - 1)]];
-                                for (i, (b, a2)) in before.iter().zip(self.g.grid.iter()).enumerate() { if b != a2 { self.flashes.push((i, now, c)); } }
-                                if let (Some(r), Some(cc)) = (d["pendingAbility"]["target"]["r"].as_u64(), d["pendingAbility"]["target"]["c"].as_u64()) {
-                                    self.flashes.push((r as usize * self.g.cols + cc as usize, now, c));
+                                let tc = match (d["pendingAbility"]["target"]["r"].as_u64(), d["pendingAbility"]["target"]["c"].as_u64()) { (Some(r), Some(cc)) => Some((r as usize, cc as usize)), _ => None };
+                                let own_fx = nr::Ability::from_id(d["pendingAbility"]["abilId"].as_str().unwrap_or("")).map_or(false, |a| self.add_fx(a, tc, c, now));
+                                if !own_fx {
+                                    for (i, (b, a2)) in before.iter().zip(self.g.grid.iter()).enumerate() { if b != a2 { self.flashes.push((i, now, c)); } }
+                                    if let Some((r, cc)) = tc { self.flashes.push((r * self.g.cols + cc, now, c)); }
                                 }
                                 self.notice = format!("{} used {}", self.online.as_ref().map_or(String::new(), |o| o.names[(pi as usize).min(o.names.len() - 1)].clone()),
                                     nr::Ability::from_id(d["pendingAbility"]["abilId"].as_str().unwrap_or("")).map_or("an ability", |a| a.name()));
@@ -599,14 +699,14 @@ impl Play {
                 let hover = matches!(self.phase, Phase::Idle) && !g.over && mx_ >= x && mx_ < x + cs && my_ >= y && my_ < y + cs;
                 // 2 px gap between cells, radius 5 (the web grid)
                 let (gx, gy, gs) = (x + 1., y + 1., cs - 2.);
+                let big = (cs / 68.).max(1.);
+                if own && st.skin == 0 && !st.low_gfx { ui::shadow(gx, gy, gs, gs, col(cur, 1.), 10. * big, 2. * big); } // web: box-shadow 0 0 10px 2px, under the cell
                 rrect(gx, gy, gs, gs, 5., col(if hover { 0x111125 } else { 0x090914 }, 1.));
+                for f in &self.fx { if let Some((hex, a)) = f.tint(r, c, now) { rrect(gx, gy, gs, gs, 5., col(hex, a)); } } // web CSS flash, under the orbs
                 if own {
                     let (b, cc) = (col(0x111122, 1.), col(cur, 1.));
                     rrect(gx, gy, gs, gs, 5., col(cur, 0.08));
-                    if st.skin == 0 && !st.low_gfx { // web: box-shadow 0 0 10px 2px + faint inset glow (flat skin and low graphics drop it)
-                        for k in 0..4 { let d = k as f32 * 2.5 + 1.; draw_rectangle_lines(x - d, y - d, cs + 2. * d, cs + 2. * d, 2.5, col(cur, 0.20 * (1. - k as f32 / 4.))); }
-                        for k in 0..3 { let d = 2. + k as f32 * 2.; draw_rectangle_lines(x + d, y + d, cs - 2. * d, cs - 2. * d, 2., col(cur, 0.07)); }
-                    }
+                    if st.skin == 0 && !st.low_gfx { ui::shadow_inset(gx, gy, gs, gs, col(cur, 0.2), 8. * big, big); } // web: inset 0 0 8px 1px (flat skin and low graphics drop the glow)
                     rrect_lines(gx, gy, gs, gs, 5., 1.5, Color::new(b.r + (cc.r - b.r) * 0.6, b.g + (cc.g - b.g) * 0.6, b.b + (cc.b - b.b) * 0.6, 1.));
                 } else {
                     rrect_lines(gx, gy, gs, gs, 5., 1.5, col(if hover { 0x1e1e40 } else { 0x111122 }, 1.));
@@ -756,6 +856,7 @@ impl Play {
                 }
             }
         }
+        for f in &self.fx { f.draw(now, board, cs, !st.low_gfx); }
         for &(i, t0, c) in self.flashes.iter().filter(|_| !st.low_gfx) {
             let age = ((now - t0) / 0.6) as f32;
             if age >= 1. { continue; }
@@ -923,7 +1024,7 @@ fn game_toast(msg: &str, until: f64, now: f64, cx: f32, h: f32) {
     let a = ((3.5 - rem) / 0.3).clamp(0., 1.).min(rem / 0.3).min(1.);
     let tw = measure_text(msg, None, 18, 1.).width + 44.;
     let (tx, ty) = (cx - tw / 2., h - 100. + (1. - a) * 14.);
-    glow(tx, ty, tw, 40., 8., col(0x1fd97a, 0.13 * a), 14.);
+    ui::shadow(tx, ty, tw, 40., col(0x1fd97a, 0.133 * a), 24., 0.);
     rrect(tx, ty, tw, 40., 8., col(0x0f0f1e, a));
     rrect_lines(tx, ty, tw, 40., 8., 1., col(0x1fd97a, 0.47 * a));
     text_c(msg, cx, ty + 26., 18., col(0x1fd97a, a));
@@ -967,6 +1068,7 @@ async fn main() {
     let mut wanted: &'static str;
     let mut show_settings = false;
     let mut settings_t = 0f32; // slide-in progress of the settings panel
+    let mut win_snap: Option<Texture2D> = None; // the blurred board behind the win overlay, grabbed once when it opens
     let mut roster = roster::Roster::default();
     let mut net: Option<Net> = None;
 
@@ -1072,7 +1174,7 @@ async fn main() {
                     let hv = !exit_ask && (mouse_position().0 - bx).hypot(mouse_position().1 - by) < 30.;
                     let c = col(COLORS[i], 1.);
                     if m > 0 {
-                        for k in 1..=4 { draw_circle(bx, by, 28. + k as f32 * 5., col(COLORS[i], 0.05)); }
+                        for (blur, a) in [(60., 0.4), (30., 1.), (14., 1.)] { ui::disc_glow(bx, by, 28., col(COLORS[i], a), blur, 0.); }
                         draw_circle(bx, by, 28., c);
                         let (t, sz) = match m { 1 => ((setup.order.iter().position(|&x| x == i).unwrap_or(0) + 1).to_string(), 22.), 2 => ("AI".to_string(), 14.), _ => ("H".to_string(), 14.) };
                         spaced_c(Face::Black, &t, bx, by + sz * 0.35, sz, 0., WHITE);
@@ -1168,7 +1270,7 @@ async fn main() {
                     draw_rectangle(0., 0., w, h, Color::new(8. / 255., 8. / 255., 16. / 255., 0.8));
                     let (mw, mh) = (380f32.min(w - 20.), 190.);
                     let (mx, my) = (w / 2. - mw / 2., h / 2. - mh / 2.);
-                    glow(mx, my, mw, mh, 16., col(0xff3355, 0.12), 24.);
+                    ui::shadow(mx, my, mw, mh, col(0xff3355, 0.12), 24., 0.);
                     rrect(mx, my, mw, mh, 16., col(ui::CARD, 1.));
                     rrect_lines(mx, my, mw, mh, 16., 1.5, col(0xff3355, 0.4));
                     spaced_c(Face::Bold, "EXIT GAME?", w / 2., my + 52., 24., 0.1, col(TEXT, 1.));
@@ -1298,9 +1400,12 @@ async fn main() {
                         flabel("Room code — share this with friends", 190.);
                         let (bw, bx, by0) = ((w - 40.).min(380.), cx - (w - 40.).min(380.) / 2., 202.);
                         let hov = { let (mx, my) = mouse_position(); mx >= bx && mx <= bx + bw && my >= by0 && my <= by0 + 60. };
+                        if hov && !st.low_gfx { ui::shadow(bx, by0, bw, 60., col(0x2a7fff, 0.133), 14., 0.); } // web .ol-code-display:hover
                         rrect(bx, by0, bw, 60., 9., col(0x090918, 1.));
                         rrect_lines(bx, by0, bw, 60., 9., 1.5, if hov { col(0x2a7fff, 0.8) } else { col(0x2a7fff, 0.27) });
-                        draw_spaced(Face::Black, &u.room_code, bx + 20., by0 + 40., 32., 0.3, WHITE);
+                        let ctw = spaced_width(Face::Black, &u.room_code, 32., 0.3);
+                        if !st.low_gfx { ui::text_halo(bx + 20., by0 + 40. - 32. * 0.72, ctw, 32. * 0.72, col(0x2a7fff, 0x88 as f32 / 255.), 8.); } // text-shadow 0 0 16px #2a7fff88
+                        draw_spaced(Face::Black, &u.room_code, bx + 20., by0 + 40., 32., 0.3, col(0x2a7fff, 1.));
                         if u.room["hasPassword"] == true { mode_icon(14, bx + 20. + spaced_width(Face::Black, &u.room_code, 32., 0.3) + 18., by0 + 28., col(DIM, 1.)); }
                         let copied = now - u.copied_at < 1.5;
                         let ct = if copied { "COPIED!" } else { "COPY" };
@@ -1327,7 +1432,7 @@ async fn main() {
                                 let (mx, my) = mouse_position();
                                 let over = (mx - bcx).hypot(my - dy) < 12.;
                                 let r = if over { 11. } else { 9. };
-                                draw_circle(bcx, dy, r + 3., Color::new(sc.r, sc.g, sc.b, 0.3));
+                                ui::disc_glow(bcx, dy, r, Color::new(sc.r, sc.g, sc.b, 1.), 8., 0.);
                                 draw_circle(bcx, dy, r, sc); draw_circle_lines(bcx, dy, r, 2., Color::new(1., 1., 1., 0.33));
                                 if over && is_mouse_button_pressed(MouseButton::Left) { n.send(Cmd::CycleColor); }
                                 let tw = spaced_width(Face::Bold, "YOU", 9., 0.14) + 12.;
@@ -1385,7 +1490,7 @@ async fn main() {
                         let a = (age / 0.25).min(1.).min(((*dur as f32 - age) / 0.25).max(0.));
                         let tw = measure_text(msg, None, 18, 1.).width + 44.;
                         let (tx, ty) = (cx - tw / 2., h - 100. + (1. - a) * 14.);
-                        glow(tx, ty, tw, 40., 8., col(0xff3355, 0.2 * a), 14.);
+                        ui::shadow(tx, ty, tw, 40., col(0xff3355, 0.2 * a), 24., 0.);
                         rrect(tx, ty, tw, 40., 8., col(0x0f0f1e, a));
                         rrect_lines(tx, ty, tw, 40., 8., 1., col(0xff3355, 0.47 * a));
                         text_c(msg, cx, ty + 26., 18., col(0xff3355, a));
@@ -1396,10 +1501,8 @@ async fn main() {
                 if !st.low_gfx {
                     let (acol, astr, at0) = p.ambient;
                     let age = (now - at0) as f32;
-                    let k = if age < 0.4 { 1. } else { (1. - (age - 0.4) / 0.6).max(0.) };
-                    if k > 0. && astr > 0. {
-                        for s in 0..14 { let f = 1. - s as f32 / 14.; draw_circle(w / 2., h / 2., w.max(h) * 0.62 * f, col(acol, astr * k / 14.)); }
-                    }
+                    let k = if age < 0.4 { 1. } else { (1. - (age - 0.4) / 0.6).max(0.).powi(2) }; // web: holds 0.4 s, then a 0.6 s ease-out fade
+                    if k > 0. && astr > 0. { ui::ambient(acol, astr * k, w, h); }
                 }
                 let nuke = p.g.nr.is_some();
                 let base = if nuke { 190. } else { 150. };
@@ -1460,14 +1563,16 @@ async fn main() {
                     text_c(&ctext, x, cy0 + 68., 26. * sc, col(0xffffff, a));
                     if st.colorblind { draw_icon(p.players[i], x - 30., cy0 + 58., 6., 0.9 * a); }
                     let gx_ = x + measure_text(&ctext, None, 26, 1.).width / 2. + 4.;
-                    if let Some((gp, gv)) = p.gain { if gp == i && gv > 0 { draw_spaced(Face::Bold, &format!("+{gv}"), gx_, cy0 + 52., 12., 0., col(0x7fff7f, 1.)); } }
+                    let gain_glow = |t: &str, y: f32, a: f32| { if !st.low_gfx { let gw = ui::spaced_width(Face::Bold, t, 12., 0.); for (sg, k) in [(7., 0.667), (4., 1.)] { ui::text_halo(gx_, y - 12. * 0.72, gw, 12. * 0.72, col(0x7fff7f, k * a), sg); } } };
+                    if let Some((gp, gv)) = p.gain { if gp == i && gv > 0 { let t = format!("+{gv}"); gain_glow(&t, cy0 + 52., 1.); draw_spaced(Face::Bold, &t, gx_, cy0 + 52., 12., 0., col(0x7fff7f, 1.)); } }
                     if let Some((gp, gv, gt)) = p.gain_commit {
                         let ga = ((now - gt) / 0.55) as f32;
-                        if gp == i && ga < 1. { draw_spaced(Face::Bold, &format!("+{gv}"), gx_, cy0 + 52. - ga * 14., 12., 0., col(0x7fff7f, 1. - ga)); }
+                        if gp == i && ga < 1. { let t = format!("+{gv}"); gain_glow(&t, cy0 + 52. - ga * 14., 1. - ga); draw_spaced(Face::Bold, &t, gx_, cy0 + 52. - ga * 14., 12., 0., col(0x7fff7f, 1. - ga)); }
                     }
                     spaced_c(Face::Mono, "ORBS", x, cy0 + 84., 10., 0.12, col(DIM, a));
                     if !dead && orbs_n > 0 && orbs_n == max_orbs {
                         // web .pc-crown: the Lucide crown, 8 px above and 6 px past the card's top-right corner
+                        if !st.low_gfx { ui::disc_glow(x0 + cw + 6. - 9., cy0 - 8. + 9., 7., col(0xffcc00, 0.6), 4., 0.); }
                         icons::draw_crown(x0 + cw + 6. - 9., cy0 - 8. + 9., 18., col(0xffcc00, 1.));
                     }
                     if let Some(&s) = p.clocks.get(i) {
@@ -1535,9 +1640,11 @@ async fn main() {
                     let bage = ((now - combo_vis.2) / 0.3) as f32;
                     let bs = if bage < 1. { 1. + 0.42 * if bage < 0.45 { bage / 0.45 } else { (1. - bage) / 0.55 } } else { 1. };
                     let cc = combo_vis.1;
-                    draw_circle(cx, cyy, 34., col(cc, 0.07 * ca));
                     spaced_c(Face::Mono, "CHAIN", cx, cyy - 34., 10., 0.22, col(DIM, ca));
-                    spaced_c(Face::Black, &combo_vis.0.to_string(), cx, cyy + 14. + 42. * (bs - 1.) * 0.35, 42. * bs, 0., col(cc, ca));
+                    let (num, nsz) = (combo_vis.0.to_string(), 42. * bs);
+                    let (ntw, nby) = (spaced_width(Face::Black, &num, nsz, 0.), cyy + 14. + 42. * (bs - 1.) * 0.35);
+                    if !st.low_gfx { for (sg, a) in [(18., 0.333), (9., 0.6)] { ui::text_halo(cx - ntw / 2., nby - nsz * 0.72, ntw, nsz * 0.72, col(cc, a * ca), sg); } }
+                    spaced_c(Face::Black, &num, cx, nby, nsz, 0., col(cc, ca));
                     spaced_c(Face::Bold, "COMBO", cx, cyy + 38., 11., 0.18, col(DIM, ca));
                 }
                 // "X left the game" side panel for 3.5 s, left of the grid
@@ -1549,6 +1656,7 @@ async fn main() {
                         let mut sz = 13.;
                         while sz > 8. && ui::spaced_width(Face::Bold, nm, sz, 0.) > 72. { sz -= 1.; }
                         let cyy = board.y + board.h / 2.;
+                        if !st.low_gfx { let ntw = ui::spaced_width(Face::Bold, nm, sz, 0.); ui::text_halo(cx - ntw / 2., cyy - 6. - sz * 0.72, ntw, sz * 0.72, col(*lc, 0x88 as f32 / 255. * fa), 6.); }
                         spaced_c(Face::Bold, nm, cx, cyy - 6., sz, 0., col(*lc, fa));
                         spaced_c(Face::Mono, "LEFT THE", cx, cyy + 12., 10., 0.12, col(DIM, fa));
                         spaced_c(Face::Mono, "GAME", cx, cyy + 25., 10., 0.12, col(DIM, fa));
@@ -1564,6 +1672,7 @@ async fn main() {
                         let txt = txt.to_uppercase();
                         let tw = ui::spaced_width(Face::Mono, &txt, 12., 0.16) + if mine { 14. } else { 0. };
                         let x0 = w / 2. - tw / 2.;
+                        if mine && !st.low_gfx { ui::text_halo(x0 + 14., rs + 12. - 12. * 0.72, tw - 14., 12. * 0.72, col(0x1fd97a, 0.4), 5.); }
                         if mine { draw_triangle(vec2(x0, rs + 3.), vec2(x0, rs + 11.), vec2(x0 + 8., rs + 7.), c); }
                         draw_spaced(Face::Mono, &txt, x0 + if mine { 14. } else { 0. }, rs + 12., 12., 0.16, c);
                         let (bw, bx, byy) = (320f32.min(w * 0.8), w / 2. - 320f32.min(w * 0.8) / 2., rs + 20.);
@@ -1571,7 +1680,7 @@ async fn main() {
                         let frac = (left / TURN_SECS).clamp(0., 1.) as f32;
                         let urgent = left <= 10.;
                         let bc = if urgent { col(0xff3355, 0.75 + 0.25 * pulse(now as f32, 0.8, 0.)) } else { col(p.color(cur), 1.) };
-                        if frac > 0.01 { rrect(bx, byy, bw * frac, 6., 3., bc); }
+                        if frac > 0.01 { if !st.low_gfx { ui::shadow(bx, byy, bw * frac, 6., col(TEXT, 1.), 6., 0.); } rrect(bx, byy, bw * frac, 6., 3., bc); }
                     }
                     for i in 0..p.players.len() {
                         let sp = 120f32.min((w - 160.) / p.players.len() as f32);
@@ -1592,7 +1701,7 @@ async fn main() {
                     let tw = ui::spaced_width(Face::Bold, &s, 14., 0.16);
                     let (bw, bh) = (tw + 40., 30.);
                     let (bx, byy) = (w / 2. - bw / 2., base + 2.);
-                    if !p.g.over && !st.low_gfx { glow(bx, byy, bw, bh, 15., Color::new(bc.r, bc.g, bc.b, 0.22), 10.); }
+                    if !p.g.over && !st.low_gfx { ui::text_halo(bx + 20., byy + bh / 2. + 5. - 14. * 0.72, tw, 14. * 0.72, Color::new(bc.r, bc.g, bc.b, 0x77 as f32 / 255.), 5.); }
                     rrect_lines(bx, byy, bw, bh, 15., 1.5, Color::new(bc.r, bc.g, bc.b, 0.67));
                     draw_spaced(Face::Bold, &s, bx + 20., byy + bh / 2. + 5., 14., 0.16, bc);
                     let mut by2 = byy + bh + 12.;
@@ -1624,13 +1733,10 @@ async fn main() {
                     let live = !show_settings && !p.rematch_ui(); // the settings panel and the rematch overlay sit above the chat
                     let (mx, my) = mouse_position();
                     let click = live && is_mouse_button_pressed(MouseButton::Left);
-                    // footer button (web: the undo button becomes the chat toggle) with a red dot while there is unread chat
-                    if button("", w / 2. + 20., by, 44., 44., GRAY) { p.toggle_chat(); }
-                    mode_icon(17, w / 2. + 42., by + 22., col(DIM, 1.));
-                    if p.chat_unread > 0 { let (dx, dy) = (w / 2. + 57.5, by + 6.5); draw_circle(dx, dy, 7., col(0xff3355, 0.3)); draw_circle(dx, dy, 3.5, col(0xff3355, 1.)); }
                     if p.chat_open {
                         let (pw, top, bot) = (220f32, 44f32, h - 50.);
                         p.block = Some(Rect::new(0., 0., pw, h));
+                        ui::shadow_off(0., 0., pw, h, col(0, 0.4), 24., 0., 4., 0.);
                         let (fs, tw) = (p.chat_fs, pw - 24.);
                         // messages are top-aligned; chat_scroll counts pixels scrolled up from the bottom
                         let hs: Vec<(Vec<String>, f32)> = p.chat.iter().map(|(_, _, t, sys)| {
@@ -1676,7 +1782,7 @@ async fn main() {
                         draw_line(191., 18.5, 200., 27.5, 1.5, c); draw_line(200., 18.5, 191., 27.5, 1.5, c);
                         if hv && click { p.toggle_chat(); }
                         let (ix, iy, iw, ih) = (12f32, bot + 10., pw - 24. - 6. - 36., 30f32);
-                        if click && mx <= pw { p.chat_focus = if mx >= ix && mx <= ix + iw && my >= iy && my <= iy + ih { "chat" } else { "" }; }
+                        if click { p.chat_focus = if mx >= ix && mx <= ix + iw && my >= iy && my <= iy + ih { "chat" } else { "" }; }
                         let mut buf = std::mem::take(&mut p.chat_input);
                         let focused = p.chat_focus == "chat";
                         if focused && live {
@@ -1686,12 +1792,13 @@ async fn main() {
                         rrect(ix, iy, iw, ih, 6., col(ui::CARD, 1.));
                         rrect_lines(ix, iy, iw, ih, 6., 1., if focused { col(0xcc44ff, 0.4) } else { col(ui::BORDER, 1.) });
                         let caret = if focused && (get_time() * 2.) as i64 % 2 == 0 { "|" } else { "" };
-                        if buf.is_empty() { draw_text("Say something...", ix + 10., iy + 20., 11., col(DIM, 1.)); if !caret.is_empty() { draw_text("|", ix + 10., iy + 20., 11., col(TEXT, 1.)); } }
+                        let (fsz, base) = (p.chat_fs, iy + ih / 2. + p.chat_fs * 0.36); // the input follows A- / A+ like the messages
+                        if buf.is_empty() { draw_text("Say something...", ix + 10., base, fsz, col(DIM, 1.)); if !caret.is_empty() { draw_text("|", ix + 10., base, fsz, col(TEXT, 1.)); } }
                         else {
                             let full = format!("{buf}{caret}");
                             let mut sh = full.as_str(); // show the tail when the text is wider than the box
-                            while sh.chars().count() > 1 && ui::measure_face(Face::Mono, sh, 11.).width > iw - 20. { sh = &sh[sh.char_indices().nth(1).unwrap().0..]; }
-                            draw_text(sh, ix + 10., iy + 20., 11., col(TEXT, 1.));
+                            while sh.chars().count() > 1 && ui::measure_face(Face::Mono, sh, fsz).width > iw - 20. { sh = &sh[sh.char_indices().nth(1).unwrap().0..]; }
+                            draw_text(sh, ix + 10., base, fsz, col(TEXT, 1.));
                         }
                         let sx = ix + iw + 6.;
                         let hv = live && mx >= sx && mx <= sx + 36. && my >= iy && my <= iy + ih;
@@ -1711,6 +1818,7 @@ async fn main() {
                     } else { p.block = None; }
                     if w < 900. { // narrow windows: round floating toggle with the unread badge (web #chat-toggle-btn)
                         let (tx, ty) = (35., h - 93.);
+                        ui::disc_glow(tx, ty + 2., 21., col(0, 0x55 as f32 / 255.), 12., 0.);
                         draw_circle(tx, ty, 21., col(0x0f0f1e, 1.)); draw_circle_lines(tx, ty, 21., 1., col(ui::BORDER, 1.));
                         mode_icon(17, tx, ty, col(DIM, 1.));
                         if p.chat_unread > 0 {
@@ -1723,20 +1831,17 @@ async fn main() {
                     }
                 }
                 let mut exit = false;
-                if p.online.is_none() {
-                    if button("", w / 2. - 124., by, 44., 44., GRAY) { p.undo(); }
-                    mode_icon(11, w / 2. - 102., by + 22., col(DIM, 1.));
-                    let sure = ng_at.map_or(false, |t| now - t < 3.); // second tap within 3 s confirms
-                    if button(if sure { "Confirm?" } else { "New Game" }, w / 2. - 70., by, 140., 44., if sure { col(0xff3355, 1.) } else { GRAY }) {
-                        if sure { exit = true; } else { ng_at = Some(now); }
-                    }
-                    if button("", w / 2. + 80., by, 44., 44., GRAY) { show_settings = true; }
-                    mode_icon(4, w / 2. + 102., by + 22., col(DIM, 1.));
-                } else {
-                    if !(p.g.over && matches!(p.phase, Phase::Idle)) && button("Leave game", w / 2. - 150., by, 160., 44., GRAY) { exit = true; }
-                    if button("", w / 2. + 74., by, 44., 44., GRAY) { show_settings = true; }
-                    mode_icon(4, w / 2. + 96., by + 22., col(DIM, 1.));
+                // footer, same in every mode (web): undo / chat toggle, New Game (second tap within 3 s confirms), settings
+                let online = p.online.is_some();
+                if button("", w / 2. - 124., by, 44., 44., GRAY) { if online { p.toggle_chat(); } else { p.undo(); } }
+                mode_icon(if online { 17 } else { 11 }, w / 2. - 102., by + 22., col(DIM, 1.));
+                if online && p.chat_unread > 0 { let (dx, dy) = (w / 2. - 86.5, by + 6.5); draw_circle(dx, dy, 7., col(0xff3355, 0.3)); draw_circle(dx, dy, 3.5, col(0xff3355, 1.)); } // web #chat-icon-dot
+                let sure = ng_at.map_or(false, |t| now - t < 3.);
+                if button(if sure { "Confirm?" } else { "New Game" }, w / 2. - 70., by, 140., 44., if sure { col(0xff3355, 1.) } else { GRAY }) {
+                    if sure { exit = true; } else { ng_at = Some(now); }
                 }
+                if button("", w / 2. + 80., by, 44., 44., GRAY) { show_settings = true; }
+                mode_icon(4, w / 2. + 102., by + 22., col(DIM, 1.));
                 if show_settings { p.block = Some(Rect::new(0., 0., w, h)); } else if p.online.is_none() { p.block = None; } // offline has no chat panel to reset it
                 if is_key_pressed(KeyCode::Escape) && !show_settings {
                     if p.g.over && matches!(p.phase, Phase::Idle) { exit = true; } else { leave_ask = !leave_ask; }
@@ -1754,12 +1859,14 @@ async fn main() {
                     next = Some(Screen::Menu);
                 }
 
-                if !p.g.over { p.won_at = -1.; }
+                if !p.g.over { p.won_at = -1.; win_snap = None; }
                 if p.g.over && matches!(p.phase, Phase::Idle) {
                     if p.won_at < 0. { p.won_at = now; }
                     let age = ((now - p.won_at) / 0.38) as f32;
                     let t = age.clamp(0., 1.);
-                    draw_rectangle(0., 0., w, h, Color::new(8. / 255., 8. / 255., 16. / 255., 0.82 * t)); // dim backdrop (the web also blurs it)
+                    if win_snap.is_none() && !st.low_gfx { win_snap = Some(ui::capture_blur(10.)); } // web: backdrop-filter blur(10px)
+                    if let Some(sn) = &win_snap { draw_texture_ex(sn, 0., 0., Color::new(1., 1., 1., t), DrawTextureParams { dest_size: Some(vec2(w, h)), ..Default::default() }); }
+                    draw_rectangle(0., 0., w, h, Color::new(8. / 255., 8. / 255., 16. / 255., 0.82 * t)); // dim backdrop
                     let wi = p.g.winner().unwrap_or(0);
                     let c = col(p.color(wi), 1.);
                     let wname = p.online.as_ref().map_or(NAMES[p.players[wi]].to_string(), |o| o.names[wi].clone());
@@ -1771,7 +1878,7 @@ async fn main() {
                     let sc = 0.55 + 0.45 * (1. + (c1 + 1.) * u * u * u + c1 * u * u);
                     let (pw_, ph_) = (cw * sc, chh * sc);
                     let (ax, ay) = (w / 2. - pw_ / 2., h / 2. - ph_ / 2.);
-                    if !st.low_gfx { glow(ax, ay, pw_, ph_, 18., Color::new(c.r, c.g, c.b, 0.2 * t), 36.); }
+                    if !st.low_gfx { ui::shadow(ax, ay, pw_, ph_, Color::new(c.r, c.g, c.b, 0.2 * t), 36., 0.); }
                     rrect(ax, ay, pw_, ph_, 18., col(ui::CARD, t));
                     rrect_lines(ax, ay, pw_, ph_, 18., 1.5, Color::new(c.r, c.g, c.b, 0.47 * t));
                     if age >= 1. {
@@ -1779,7 +1886,7 @@ async fn main() {
                         let nm = format!("{wname}{} wins!", if p.ai[wi] != 0 { " (AI)" } else { "" });
                         let mut nsz = 34.;
                         while nsz > 16. && spaced_width(Face::Bold, &nm, nsz, 0.04) > cw - 60. { nsz -= 2.; }
-                        if !st.low_gfx { for (dx, dy) in [(-2., 0.), (2., 0.), (0., -2.), (0., 2.)] { spaced_c(Face::Bold, &nm, w / 2. + dx, ct + 104. + dy, nsz, 0.04, Color::new(c.r, c.g, c.b, 0.18)); } } // text glow
+                        if !st.low_gfx { let tw = spaced_width(Face::Bold, &nm, nsz, 0.04); ui::text_halo(w / 2. - tw / 2., ct + 104. - nsz * 0.72, tw, nsz * 0.72, c, 14.); } // text-shadow 0 0 28px
                         spaced_c(Face::Bold, &nm, w / 2., ct + 104., nsz, 0.04, c);
                         spaced_c(Face::Mono, "All opponents eliminated", w / 2., ct + 132., 13., 0.04, col(DIM, 1.));
                         // summary panel: winner-coloured border, icon rows, "by <player>" under the chain
@@ -1849,6 +1956,7 @@ async fn main() {
                 let bh = 28. + msg_h + 16. + if voting { 60. } else { 0. } + status_h + 16. + 16. + 28.;
                 let (bx, by0) = (w / 2. - bw / 2., h / 2. - bh / 2.);
                 draw_rectangle(0., 0., w, h, Color::new(0., 0., 0., 0.7));
+                ui::shadow(bx, by0, bw, bh, col(0, 0.6), 40., 0.);
                 rrect(bx, by0, bw, bh, 18., col(ui::CARD, 1.));
                 rrect_lines(bx, by0, bw, bh, 18., 1., Color::new(1., 1., 1., 0.12));
                 let mut y = by0 + 28.;
@@ -1896,6 +2004,7 @@ async fn main() {
             let (pw, ph) = (460f32.min(w - 20.), 486f32);
             let (px, py) = (w / 2. - pw / 2., ((h - ph) / 2.).max(10.) + (1. - settings_t) * 24.);
             draw_rectangle(0., 0., w, h, Color::new(0., 0., 0., 0.55 * settings_t));
+            ui::shadow_off(px, py, pw, ph, col(0, 0.65 * settings_t), 40., 0., 0., 8.);
             card(px, py, pw, ph);
             draw_spaced(ui::Face::Bold, "SETTINGS", px + 24., py + 38., 22., 0.12, col(ui::TEXT, 1.));
             let (lx, rx) = (px + 24., px + pw - 24.);
@@ -2096,6 +2205,34 @@ mod tests {
     }
 
     #[test]
+    fn row_column_and_airstrike_flashes_follow_the_web() {
+        let (mut sfx, now) = (Sfx::new(None, 0.), 0.);
+        let mut p = nuke_play(vec![0, 1]);
+        p.g.grid[0] = game::Cell { owner: 0, count: 1 };
+        p.g.grid[6 * 3 + 2] = game::Cell { owner: 1, count: 2 };
+        p.g.recount_orbs_for_test();
+        p.g.has_moved = vec![true, true];
+        p.g.nr.as_mut().unwrap().meter[0] = METER_MAX;
+        p.card_click(0, now, &mut sfx);
+        p.target_click(3, 0, now, &mut sfx); // Carpet Bomb on row 3
+        assert_eq!(p.fx.len(), 1);
+        assert!(p.flashes.is_empty(), "no generic ring: the web has its own animation");
+        let f = &p.fx[0];
+        assert_eq!(f.tint(3, 0, 0.0).map(|t| t.0), Some(0xff3355));
+        assert!(f.tint(2, 0, 0.0).is_none(), "only the chosen row flashes");
+        assert!(f.tint(3, 1, 0.02).is_none() && f.tint(3, 1, 0.05).is_some(), "cell c starts c x 30 ms late");
+        assert!(f.tint(3, 0, 0.6).is_none(), "gone after 0.55 s");
+        let (a0, a1) = (f.tint(3, 0, 0.0).unwrap().1, f.tint(3, 0, 0.3).unwrap().1);
+        assert!((a0 - 0.55).abs() < 1e-6 && a1 < a0);
+        let col_fx = Fx { kind: 1, t0: 0., color: 0, r: 0, c: 5 };
+        assert_eq!(col_fx.tint(2, 5, 0.06).map(|t| t.0), Some(0x2a7fff));
+        assert!(col_fx.tint(2, 4, 0.06).is_none());
+        let air = Fx { kind: 2, t0: 0., color: 0, r: 1, c: 1 };
+        assert!((air.tint(1, 1, 0.0).unwrap().1 - 0.4).abs() < 1e-6);
+        assert!(air.tint(1, 1, 0.36).unwrap().1 < 0.11 && air.tint(0, 1, 0.1).is_none());
+    }
+
+    #[test]
     fn nuclear_airstrike_chain_ends_the_ability_turn() {
         let (mut sfx, mut now) = (Sfx::new(None, 0.), 0.);
         let mut p = nuke_play(vec![0, 1]);
@@ -2147,7 +2284,7 @@ mod tests {
         assert_eq!(guest.g.current, 1);
         assert_eq!(guest.g.nr.as_ref().unwrap().meter[0], 0);
         assert_eq!(guest.g.nr.as_ref().unwrap().ability_idx[0], 1);
-        assert!(!guest.flashes.is_empty(), "the guest sees the ability");
+        assert!(!guest.flashes.is_empty() || !guest.fx.is_empty(), "the guest sees the ability");
     }
 
     #[test]

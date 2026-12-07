@@ -11,7 +11,7 @@ const FOOT: f32 = 34.;
 const ORBS: [&[(f32, f32)]; 4] = [&[], &[(0., 0.)], &[(-22., -13.), (22., 13.)], &[(-18., -23.), (22., -4.), (-7., 26.)]];
 
 #[derive(Default)]
-pub struct Roster { pub open: bool, scroll: f32, demo: Option<Open> }
+pub struct Roster { pub open: bool, scroll: f32, demo: Option<Open>, snap: Option<Texture2D> } // snap: the blurred page behind the modal
 struct Open { ci: usize, di: usize, t_act: Option<f64> }
 
 fn wrap(text: &str, size: u16, maxw: f32) -> Vec<String> {
@@ -107,7 +107,7 @@ impl Roster {
             }
             ry += row_h[r];
         }
-        if let Some((ci, di)) = opened { self.demo = Some(Open { ci, di, t_act: None }); }
+        if let Some((ci, di)) = opened { self.demo = Some(Open { ci, di, t_act: None }); self.snap = None; }
 
         // fixed top bar and footer
         draw_rectangle(0., 0., w, HEAD, col(0x0c0c10, 1.));
@@ -136,6 +136,8 @@ impl Roster {
         let o = self.demo.as_ref().unwrap();
         let (c, d): (_, &Demo) = (&ROSTER[o.ci], &DEMOS[o.di]);
         let ability = c.abilities.iter().find(|a| a.id == d.id).unwrap();
+        if self.snap.is_none() { self.snap = Some(crate::ui::capture_blur(10.)); } // web: backdrop-filter blur(10px)
+        if let Some(t) = &self.snap { draw_texture_ex(t, 0., 0., WHITE, DrawTextureParams { dest_size: Some(vec2(w, h)), ..Default::default() }); }
         draw_rectangle(0., 0., w, h, Color::new(0., 0., 0., 0.7));
         let (bw, bh) = (460f32.min(w - 20.), 640f32.min(h - 20.));
         let (bx, by) = (w / 2. - bw / 2., h / 2. - bh / 2.);
@@ -213,6 +215,6 @@ impl Roster {
         let o = self.demo.as_mut().unwrap();
         if act && can { o.t_act = Some(now); }
         if reset { o.t_act = None; }
-        if close || outside { self.demo = None; }
+        if close || outside { self.demo = None; self.snap = None; }
     }
 }

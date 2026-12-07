@@ -2,7 +2,7 @@
 //! in the web version's look. Colours are the web's CSS variables.
 use macroquad::prelude::*;
 use std::cell::OnceCell;
-use std::f32::consts::{PI, TAU};
+use std::f32::consts::{PI, SQRT_2, TAU};
 
 pub fn col(hex: u32, a: f32) -> Color {
     Color::new(((hex >> 16) & 255) as f32 / 255., ((hex >> 8) & 255) as f32 / 255., (hex & 255) as f32 / 255., a)
@@ -65,15 +65,7 @@ pub fn title(s: &str, cx: f32, y: f32, size: f32) { spaced_c(Face::Bold, &s.to_u
 pub fn logo(text: &str, cx: f32, baseline: f32, size: f32, alpha: f32, glow: bool) {
     let ws: Vec<f32> = text.chars().map(|c| advance(Face::Black, c, size, 0.12)).collect();
     let x0 = cx - (ws.iter().sum::<f32>() - size * 0.12) / 2.;
-    if glow {
-        for (rad, a) in [(size * 0.16, 0.035), (size * 0.08, 0.05)] {
-            for k in 0..8 {
-                let (dx, dy) = ((k as f32 * TAU / 8.).cos() * rad, (k as f32 * TAU / 8.).sin() * rad);
-                let mut x = x0;
-                for (i, c) in text.chars().enumerate() { draw_face(Face::Black, &c.to_string(), x + dx, baseline + dy, size, col(0x9933ff, a * alpha)); x += ws[i]; }
-            }
-        }
-    }
+    if glow { text_halo(x0, baseline - size * 0.72, ws.iter().sum::<f32>() - size * 0.12, size * 0.72, col(0x9933ff, 0x55 as f32 / 255. * alpha), size * 0.54); } // drop-shadow(0 0 28px #9933ff55)
     let n = (text.chars().count() as f32 - 1.).max(1.);
     let mut x = x0;
     for (i, c) in text.chars().enumerate() {
@@ -120,6 +112,182 @@ pub fn glow(x: f32, y: f32, w: f32, h: f32, r: f32, c: Color, reach: f32) {
         rrect_lines(x - g, y - g, w + 2. * g, h + 2. * g, r + g, 2., Color::new(c.r, c.g, c.b, c.a * 0.5 * (1. - k as f32 / 6.)));
     }
 }
+// ---- soft light: CSS box-shadow / drop-shadow / blurred gradients, drawn smooth ----
+fn erf(x: f32) -> f32 { // Abramowitz & Stegun 7.1.26
+    let t = 1. / (1. + 0.3275911 * x.abs());
+    let y = 1. - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * (-x * x).exp();
+    y.copysign(x)
+}
+/// How much of the span [a, b] a gaussian of width `s` centred on p covers: one axis of a blurred rectangle.
+fn span(p: f32, a: f32, b: f32, s: f32) -> f32 { (0.5 * (erf((p - a) / (s * SQRT_2)) - erf((p - b) / (s * SQRT_2)))).max(0.) }
+/// Sorted grid lines: dense around each shadow edge, plus the box edges (so the box can be cut out).
+fn axis(edges: [f32; 2], s: f32, lo: f32, hi: f32) -> Vec<f32> {
+    let mut v: Vec<f32> = vec![lo, hi];
+    for e in edges { for k in [-3., -2., -1.3, -0.6, 0., 0.6, 1.3, 2., 3.] { v.push(e + k * s); } }
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    v.dedup_by(|a, b| (*a - *b).abs() < 0.01);
+    v
+}
+/// A grid of vertices coloured by `alpha(i, j)`; the GPU interpolates between them.
+fn grid_mesh(xs: &[f32], ys: &[f32], c: Color, alpha: impl Fn(usize, usize) -> f32, skip: impl Fn(f32, f32) -> bool) {
+    let nx = xs.len();
+    let mut vertices = Vec::with_capacity(nx * ys.len());
+    for j in 0..ys.len() { for i in 0..nx { vertices.push(Vertex::new(xs[i], ys[j], 0., 0., 0., Color::new(c.r, c.g, c.b, c.a * alpha(i, j)))); } }
+    let mut indices: Vec<u16> = vec![];
+    for j in 0..ys.len() - 1 { for i in 0..nx - 1 {
+        if skip((xs[i] + xs[i + 1]) / 2., (ys[j] + ys[j + 1]) / 2.) { continue; }
+        let a = (j * nx + i) as u16;
+        indices.extend_from_slice(&[a, a + 1, a + nx as u16, a + 1, a + 1 + nx as u16, a + nx as u16]);
+    } }
+    draw_mesh(&Mesh { vertices, indices, texture: None });
+}
+/// CSS `box-shadow: ox oy blur spread colour`: a gaussian of sigma blur/2 around the box, which itself stays clear.
+pub fn shadow_off(x: f32, y: f32, w: f32, h: f32, c: Color, blur: f32, spread: f32, ox: f32, oy: f32) {
+    let s = (blur / 2.).max(0.5);
+    let (ax, bx, ay, by) = (x - spread + ox, x + w + spread + ox, y - spread + oy, y + h + spread + oy);
+    let (xs, ys) = (axis([ax, bx], s, x, x + w), axis([ay, by], s, y, y + h));
+    let (gx, gy): (Vec<f32>, Vec<f32>) = (xs.iter().map(|&p| span(p, ax, bx, s)).collect(), ys.iter().map(|&p| span(p, ay, by, s)).collect());
+    grid_mesh(&xs, &ys, c, |i, j| gx[i] * gy[j], |cx, cy| cx > x && cx < x + w && cy > y && cy < y + h);
+}
+pub fn shadow(x: f32, y: f32, w: f32, h: f32, c: Color, blur: f32, spread: f32) { shadow_off(x, y, w, h, c, blur, spread, 0., 0.) }
+/// CSS `box-shadow: inset 0 0 blur spread colour`, drawn inside the box only.
+pub fn shadow_inset(x: f32, y: f32, w: f32, h: f32, c: Color, blur: f32, spread: f32) {
+    let s = (blur / 2.).max(0.5);
+    let (ax, bx, ay, by) = (x + spread, x + w - spread, y + spread, y + h - spread);
+    let keep = |v: Vec<f32>, lo: f32, hi: f32| -> Vec<f32> { v.into_iter().filter(|p| *p >= lo - 0.01 && *p <= hi + 0.01).collect() };
+    let (xs, ys) = (keep(axis([ax, bx], s, x, x + w), x, x + w), keep(axis([ay, by], s, y, y + h), y, y + h));
+    let (gx, gy): (Vec<f32>, Vec<f32>) = (xs.iter().map(|&p| span(p, ax, bx, s)).collect(), ys.iter().map(|&p| span(p, ay, by, s)).collect());
+    grid_mesh(&xs, &ys, c, |i, j| 1. - gx[i] * gy[j], |_, _| false);
+}
+/// Glow behind a line of text (CSS text-shadow / drop-shadow): the text's box blurred by `sigma`, at about the text's ink density.
+pub fn text_halo(x: f32, y: f32, w: f32, h: f32, c: Color, sigma: f32) {
+    let (xs, ys) = (axis([x, x + w], sigma, x, x + w), axis([y, y + h], sigma, y, y + h));
+    let (gx, gy): (Vec<f32>, Vec<f32>) = (xs.iter().map(|&p| span(p, x, x + w, sigma)).collect(), ys.iter().map(|&p| span(p, y, y + h, sigma)).collect());
+    grid_mesh(&xs, &ys, Color::new(c.r, c.g, c.b, c.a * 0.5), |i, j| gx[i] * gy[j], |_, _| false);
+}
+/// CSS `radial-gradient(ellipse at center, colour 0%, transparent 70%)` over the window (farthest-corner ellipse).
+pub fn ambient(c: u32, a: f32, w: f32, h: f32) {
+    let (rx, ry) = (0.7 * SQRT_2 * w / 2., 0.7 * SQRT_2 * h / 2.);
+    let mut vertices = vec![Vertex::new(w / 2., h / 2., 0., 0., 0., col(c, a))];
+    for k in 0..64 { let an = k as f32 / 64. * TAU; vertices.push(Vertex::new(w / 2. + rx * an.cos(), h / 2. + ry * an.sin(), 0., 0., 0., col(c, 0.))); }
+    let indices = (0..64u16).flat_map(|i| [0, 1 + i, 1 + (i + 1) % 64]).collect();
+    draw_mesh(&Mesh { vertices, indices, texture: None });
+}
+const BLOB_N: usize = 160;
+const BLOB_HALF: f32 = 1.7; // the sprite covers +-1.7 blob radii
+thread_local! { static BLOB: std::cell::RefCell<Option<Texture2D>> = const { std::cell::RefCell::new(None) }; }
+/// The web's blob: a radial gradient (full at the centre, clear at r) under `blur(70px)`, i.e. a gaussian of about 0.2 r.
+fn blob_texture() -> Texture2D {
+    let n = BLOB_N;
+    let unit = 2. * BLOB_HALF / n as f32; // radii per texel
+    let c = (n as f32 - 1.) / 2.;
+    let mut a: Vec<f32> = (0..n * n).map(|i| { let (x, y) = ((i % n) as f32 - c, (i / n) as f32 - c); (1. - (x * x + y * y).sqrt() * unit).max(0.) }).collect();
+    let sigma = 0.2 / unit;
+    let k = (3. * sigma).ceil() as i32;
+    let w: Vec<f32> = (-k..=k).map(|t| (-((t * t) as f32) / (2. * sigma * sigma)).exp()).collect();
+    let sum: f32 = w.iter().sum();
+    for horizontal in [true, false] {
+        let mut out = vec![0f32; n * n];
+        for y in 0..n { for x in 0..n {
+            let mut acc = 0.;
+            for (j, wt) in w.iter().enumerate() {
+                let o = j as i32 - k;
+                let (xx, yy) = if horizontal { (x as i32 + o, y as i32) } else { (x as i32, y as i32 + o) };
+                if xx >= 0 && yy >= 0 && (xx as usize) < n && (yy as usize) < n { acc += a[yy as usize * n + xx as usize] * wt; }
+            }
+            out[y * n + x] = acc / sum;
+        } }
+        a = out;
+    }
+    let mut bytes = Vec::with_capacity(n * n * 4);
+    for v in a { bytes.extend_from_slice(&[255, 255, 255, (v * 255.).round() as u8]); }
+    let t = Texture2D::from_rgba8(n as u16, n as u16, &bytes);
+    t.set_filter(FilterMode::Linear);
+    t
+}
+/// A soft-edged disc blurred by a gaussian: `ratio` = sigma / radius. Returns the texture and how many radii it covers each side.
+fn disc_texture(ratio: f32) -> (Texture2D, f32) {
+    let n = 128usize;
+    let half = 1. + 3. * ratio;
+    let unit = 2. * half / n as f32; // radii per texel
+    let c = (n as f32 - 1.) / 2.;
+    let mut a: Vec<f32> = (0..n * n).map(|i| { let (x, y) = ((i % n) as f32 - c, (i / n) as f32 - c); ((1. - (x * x + y * y).sqrt() * unit) / unit + 0.5).clamp(0., 1.) }).collect();
+    let sigma = (ratio / unit).max(0.3);
+    let k = (3. * sigma).ceil() as i32;
+    let w: Vec<f32> = (-k..=k).map(|t| (-((t * t) as f32) / (2. * sigma * sigma)).exp()).collect();
+    let sum: f32 = w.iter().sum();
+    for horizontal in [true, false] {
+        let mut out = vec![0f32; n * n];
+        for y in 0..n { for x in 0..n {
+            let mut acc = 0.;
+            for (j, wt) in w.iter().enumerate() {
+                let o = j as i32 - k;
+                let (xx, yy) = if horizontal { (x as i32 + o, y as i32) } else { (x as i32, y as i32 + o) };
+                if xx >= 0 && yy >= 0 && (xx as usize) < n && (yy as usize) < n { acc += a[yy as usize * n + xx as usize] * wt; }
+            }
+            out[y * n + x] = acc / sum;
+        } }
+        a = out;
+    }
+    let mut bytes = Vec::with_capacity(n * n * 4);
+    for v in a { bytes.extend_from_slice(&[255, 255, 255, (v * 255.).round() as u8]); }
+    let t = Texture2D::from_rgba8(n as u16, n as u16, &bytes);
+    t.set_filter(FilterMode::Linear);
+    (t, half)
+}
+thread_local! { static DISCS: std::cell::RefCell<std::collections::HashMap<i32, (Texture2D, f32)>> = std::cell::RefCell::new(std::collections::HashMap::new()); }
+/// CSS `box-shadow: 0 0 blur spread colour` around a circle of radius r (the circle itself is not cleared).
+pub fn disc_glow(cx: f32, cy: f32, r: f32, c: Color, blur: f32, spread: f32) {
+    let r = r + spread;
+    let key = ((blur / 2. / r) * 20.).round().max(1.) as i32; // textures are shared per 0.05 of sigma / radius
+    DISCS.with(|d| {
+        let mut d = d.borrow_mut();
+        let (tex, half) = d.entry(key).or_insert_with(|| disc_texture(key as f32 / 20.));
+        let side = r * 2. * *half;
+        draw_texture_ex(tex, cx - side / 2., cy - side / 2., c, DrawTextureParams { dest_size: Some(vec2(side, side)), ..Default::default() });
+    });
+}
+/// CSS `backdrop-filter: blur(sigma)` of whatever is on screen right now, as a texture to draw under an overlay.
+/// It is a snapshot taken once when the overlay opens, so what is behind it holds still.
+pub fn capture_blur(sigma: f32) -> Texture2D {
+    let img = get_screen_data();
+    let (iw, ih) = (img.width as usize, img.height as usize);
+    let f = 4usize; // blur at quarter size
+    let (w, h) = ((iw / f).max(1), (ih / f).max(1));
+    let mut px = vec![[0f32; 3]; w * h];
+    for y in 0..h { for x in 0..w {
+        let mut acc = [0f32; 3];
+        for dy in 0..f { for dx in 0..f {
+            let (sx, sy) = ((x * f + dx).min(iw - 1), ih - 1 - (y * f + dy).min(ih - 1)); // the grab runs bottom-up
+            let i = (sy * iw + sx) * 4;
+            for k in 0..3 { acc[k] += img.bytes[i + k] as f32; }
+        } }
+        px[y * w + x] = [acc[0] / (f * f) as f32 / 255., acc[1] / (f * f) as f32 / 255., acc[2] / (f * f) as f32 / 255.];
+    } }
+    let sg = (sigma * w as f32 / screen_width()).max(0.5);
+    let k = (3. * sg).ceil() as i32;
+    let wts: Vec<f32> = (-k..=k).map(|t| (-((t * t) as f32) / (2. * sg * sg)).exp()).collect();
+    let sum: f32 = wts.iter().sum();
+    for horizontal in [true, false] {
+        let mut out = vec![[0f32; 3]; w * h];
+        for y in 0..h { for x in 0..w {
+            let mut acc = [0f32; 3];
+            for (j, wt) in wts.iter().enumerate() {
+                let o = j as i32 - k;
+                let (xx, yy) = if horizontal { ((x as i32 + o).clamp(0, w as i32 - 1), y as i32) } else { (x as i32, (y as i32 + o).clamp(0, h as i32 - 1)) };
+                let q = px[yy as usize * w + xx as usize];
+                for c in 0..3 { acc[c] += q[c] * wt; }
+            }
+            out[y * w + x] = [acc[0] / sum, acc[1] / sum, acc[2] / sum];
+        } }
+        px = out;
+    }
+    let mut bytes = Vec::with_capacity(w * h * 4);
+    for q in px { bytes.extend_from_slice(&[(q[0] * 255.) as u8, (q[1] * 255.) as u8, (q[2] * 255.) as u8, 255]); }
+    let t = Texture2D::from_rgba8(w as u16, h as u16, &bytes);
+    t.set_filter(FilterMode::Linear);
+    t
+}
 thread_local! { static MOUSE_DY: std::cell::Cell<f32> = const { std::cell::Cell::new(0.) }; }
 /// Screens drawn under a vertical camera shift (the centred lobby) tell the widgets, so hit-tests still line up.
 pub fn set_mouse_dy(dy: f32) { MOUSE_DY.with(|c| c.set(dy)); }
@@ -150,7 +318,7 @@ pub fn button(label: &str, x: f32, y: f32, w: f32, h: f32, c: Color) -> bool {
         let (a, b, accent) = if c == WHITE { (col(0xff3355, 1.), col(PURPLE, 1.), col(PURPLE, 1.)) } else { (c, c, c) };
         let al = if hv { 0.2 } else { 0.133 };
         rrect_grad(x, y, w, h, 9., Color::new(a.r, a.g, a.b, al), Color::new(b.r, b.g, b.b, al));
-        if hv { glow(x, y, w, h, 9., Color::new(accent.r, accent.g, accent.b, 0.27), 12.); }
+        if hv { shadow(x, y, w, h, Color::new(accent.r, accent.g, accent.b, 0.27), 20., 0.); }
         rrect_lines(x, y, w, h, 9., 1.5, Color::new(accent.r, accent.g, accent.b, if hv { 1. } else { 0.47 }));
         let s = label.to_uppercase();
         let sz = fit(Face::Bold, &s, (h * 0.34).min(20.), 0.14, w - 20.);
@@ -162,7 +330,7 @@ pub fn button(label: &str, x: f32, y: f32, w: f32, h: f32, c: Color) -> bool {
 /// Option chip (web .pill): grid size, player count, timed length.
 pub fn pill(label: &str, x: f32, y: f32, w: f32, h: f32, active: bool) -> bool {
     let hv = hot(x, y, w, h);
-    if active { rrect(x, y, w, h, 7., col(0x9933ff, 0.133)); glow(x, y, w, h, 7., col(PURPLE, 0.27), 8.); }
+    if active { rrect(x, y, w, h, 7., col(0x9933ff, 0.133)); shadow(x, y, w, h, col(PURPLE, 0.27), 10., 0.); }
     else if hv { rrect(x, y, w, h, 7., col(0x9933ff, 0.05)); }
     rrect_lines(x, y, w, h, 7., 1.5, if active { col(PURPLE, 1.) } else if hv { col(0x9933ff, 0.4) } else { col(BORDER, 1.) });
     let sz = fit(Face::Mono, label, (h * 0.5).min(24.), 0., w - 8.);
@@ -190,7 +358,7 @@ pub fn slider(label: &str, x: f32, y: f32, w: f32, v: f32) -> f32 {
 pub fn slider_at(tx: f32, ty: f32, w: f32, v: f32) -> f32 {
     rrect(tx, ty - 1.5, w, 3., 1.5, col(BORDER, 1.));
     rrect(tx, ty - 1.5, (w * v).max(3.), 3., 1.5, col(PURPLE, 0.6));
-    draw_circle(tx + w * v, ty, 12., col(PURPLE, 0.12));
+    disc_glow(tx + w * v, ty, 7., col(PURPLE, 0.5), 6., 0.);
     draw_circle(tx + w * v, ty, 7., col(PURPLE, 1.));
     draw_text(&format!("{}", (v * 100.).round() as i32), tx + w + 16., ty + 5., 18., col(DIM, 1.));
     let (mx, my) = mouse_position();
@@ -205,7 +373,12 @@ pub fn blobs(now: f64, w: f32, h: f32) {
         let t = now as f32 * 1000. * spd;
         let (x, y) = (bx * w + (t + ph).sin() * 0.13 * w, by * h + (t * 0.7 + ph).cos() * 0.11 * h);
         let rad = r * w.min(h) * (1. + 0.06 * (t * 1.3 + ph).sin());
-        for k in 0..10 { let f = 1. - k as f32 / 10.; draw_circle(x, y, rad * f, col(c, 0.16 / 10.)); }
+        BLOB.with(|b| {
+            let mut b = b.borrow_mut();
+            let tex = b.get_or_insert_with(blob_texture);
+            let side = rad * 2. * BLOB_HALF;
+            draw_texture_ex(tex, x - side / 2., y - side / 2., col(c, 0x28 as f32 / 255.), DrawTextureParams { dest_size: Some(vec2(side, side)), ..Default::default() });
+        });
     }
 }
 
@@ -337,4 +510,35 @@ pub fn segmented(labels: &[&str], x: f32, y: f32, w: f32, h: f32, sel: usize) ->
         if clicked(sx, y, sw, h) { hit = Some(i); }
     }
     hit
+}
+
+#[cfg(test)]
+mod soft_light_tests {
+    use super::*;
+
+    #[test]
+    fn erf_matches_known_values() {
+        assert!(erf(0.).abs() < 1e-6);
+        assert!((erf(1.) - 0.842_700_8).abs() < 2e-4 && (erf(-1.) + 0.842_700_8).abs() < 2e-4);
+        assert!((erf(3.) - 1.).abs() < 1e-3);
+    }
+
+    #[test]
+    fn blurred_span_is_half_at_the_edge_and_full_deep_inside() {
+        let s = 5.;
+        assert!((span(0., 0., 100., s) - 0.5).abs() < 1e-3, "half coverage right on the edge");
+        assert!((span(50., 0., 100., s) - 1.).abs() < 1e-3, "full coverage deep inside");
+        assert!(span(-4. * s, 0., 100., s) < 0.001, "nothing four sigma outside");
+        assert!(span(50., 40., 60., 50.) < 0.2, "a narrow box under a wide blur stays faint");
+    }
+
+    #[test]
+    fn grid_lines_are_sorted_include_the_box_and_stay_small() {
+        let v = axis([-2., 108.], 5., 0., 100.);
+        assert!(v.windows(2).all(|w| w[0] < w[1]), "strictly increasing, no duplicates");
+        assert!(v.contains(&0.) && v.contains(&100.), "the box edges are grid lines so the box can be cut out");
+        assert!(v.len() <= 20, "a 20 x 20 grid fits u16 indices: {}", v.len());
+        let tiny = axis([0., 7.], 3., 0., 7.); // a 7 px dot: the two edges' lines interleave
+        assert!(tiny.windows(2).all(|w| w[0] < w[1]));
+    }
 }

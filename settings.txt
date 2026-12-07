@@ -1,8 +1,8 @@
 music=0.5
 sfx=0.55
 low_gfx=false
-shake=true
+shake=false
 skin=0
-colorblind=false
+colorblind=true
 fullscreen=true
 name=Rust
