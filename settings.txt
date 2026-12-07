@@ -4,5 +4,5 @@ low_gfx=false
 shake=true
 skin=0
 colorblind=false
-fullscreen=false
+fullscreen=true
 name=Rust

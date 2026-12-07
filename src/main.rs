@@ -624,7 +624,6 @@ impl Play {
                 let count = if cell.count >= crit { cell.count - crit } else { cell.count };
                 if count == 0 { continue; }
                 let oc = self.color(cell.owner as usize);
-                let k = cs / 56.;
                 let (cx, cy) = (x + cs / 2., y + cs / 2.);
                 let near_raw = count + 1 == crit; // one orb from exploding
                 let near = near_raw && !st.low_gfx;
@@ -675,12 +674,16 @@ impl Play {
                 // the web spins the whole ring of orbs: 4 s per turn, 1.6 s when one orb from exploding
                 let ang = if st.low_gfx { 0. } else { t * std::f32::consts::TAU / if near { 1.6 } else { 4.0 } };
                 let (sn, cn) = ang.sin_cos();
-                for (i, (dx, dy)) in ORB_POS[(count as usize).min(3)].iter().enumerate() {
+                // web renderCell: orb = clamp(floor(cell*0.26), 7, 17) px; the offsets are fixed px, only shrunk to fit a small cell
+                let osz = (cs * 0.26).floor().clamp(7., 17.);
+                let raw = ORB_POS[(count as usize).min(3)];
+                let k = (((cs / 2. - osz / 2. - 2.).max(1.)) / raw.iter().map(|p| p.0.hypot(p.1)).fold(0.001, f32::max)).min(1.);
+                for (i, (dx, dy)) in raw.iter().enumerate() {
                     let (rx, ry) = (dx * cn - dy * sn, dx * sn + dy * cn);
                     let tt = now as f32 * 3.0 + (r * 7 + c * 3 + i) as f32; // the gentle drift every orb has
                     let (wx, wy) = if st.low_gfx || st.skin == 1 { (0., 0.) } else { (tt.sin() * (1.0 + quiver), (tt * 1.3).cos() * (1.0 + quiver)) };
                     let wob = if st.low_gfx || st.skin == 1 { 1. } else if near { 1. + 0.28 * pulse(t, 0.55, 0.) } else { 1. + 0.18 * pulse(t, 2.4, [0., 0.2, 0.4][i.min(2)]) };
-                    orbs.push((cx + (rx + wx) * k + sx, cy + (ry + wy) * k + sy, (cs * 0.26).clamp(7., 17.) / 2. * scale * wob, oc, fade)); // web orb: clamp(cell*0.26, 7, 17) px
+                    orbs.push((cx + (rx + wx) * k + sx, cy + (ry + wy) * k + sy, osz / 2. * scale * wob, oc, fade));
                 }
                 if count > 3 { // the web's corner count once a cell holds more than three
                     let (s, fs) = (count.to_string(), (cs * 0.2).max(10.));
@@ -780,7 +783,6 @@ fn orb(x: f32, y: f32, r: f32, hex: u32, a: f32, st: &Settings) {
         for (d, al) in [(3.25, 0.035), (2.0, 0.07), (1.0, 0.14), (0.45, 0.28)] { draw_circle(x, y, r + sz * d, col(hex, al * a)); }
     }
     draw_circle(x, y, r, col(hex, a));
-    if st.skin == 0 && !st.low_gfx { draw_circle(x - r * 0.3, y - r * 0.3, r * 0.35, Color::new(1., 1., 1., 0.35 * a)); }
 }
 
 fn field(id: &'static str, label: &str, x: f32, y: f32, w: f32, buf: &mut String, focus: &mut &'static str, typed: &[char], max: usize, upper: bool) {
@@ -939,7 +941,6 @@ async fn main() {
             next_frame().await;
             continue;
         }
-        if !matches!(screen, Screen::Intro(_) | Screen::Menu | Screen::Game(_)) && button("Settings", w - 130., 14., 116., 36., GRAY) { show_settings = true; }
 
         match &mut screen {
             Screen::Intro(intro) => { if intro.frame(now, dt, w, h) { next = Some(Screen::Menu); } }
@@ -995,7 +996,7 @@ async fn main() {
                 if !setup.custom {
                     let pw = (iw - 28.) / 5.;
                     for (k, s) in (6..=10).enumerate() {
-                        if pill(&format!("{s}x{s}"), ix + k as f32 * (pw + 7.), py, pw, 38., setup.rows == s) { setup.rows = s; setup.cols = s; }
+                        if pill(&format!("{s}×{s}"), ix + k as f32 * (pw + 7.), py, pw, 38., setup.rows == s) { setup.rows = s; setup.cols = s; }
                     }
                 } else {
                     let mut x = w / 2. - 136.;
@@ -1005,7 +1006,7 @@ async fn main() {
                         text_c(&v.to_string(), x + 58., py + 27., 24., WHITE);
                         if arrow_btn(x + 86., py + 4., 30., false) { *v = (*v + 1).min(16); }
                         x += 116.;
-                        if axis == 0 { text_c("x", x + 20., py + 26., 20., dim); x += 40.; }
+                        if axis == 0 { text_c("×", x + 20., py + 26., 20., dim); x += 40.; }
                     }
                 }
 
@@ -1018,7 +1019,7 @@ async fn main() {
                     if toggle(ix + iw - 52., ry - 11., on) {
                         match k {
                             0 => setup.timed = if on { 0 } else { 60 },
-                            1 => { setup.custom = !on; setup.rows = 8; setup.cols = 8; }
+                            1 => { setup.custom = !on; if !on { setup.rows = 8; setup.cols = 8; } } // turning it off keeps the size, like the web
                             _ => {
                                 setup.nuclear = !on; setup.nr_t = now;
                                 if !on { for i in 0..8 { if setup.modes[i] >= 2 { setup.modes[i] = 0; setup.order.retain(|&x| x != i); } } }
@@ -1146,7 +1147,7 @@ async fn main() {
                         flabel("Number of Players", 196.);
                         for k in 0..7 { if pill(&format!("{}", k + 2), cx - 224. + k as f32 * 64., 208., 56., 40., u.players == k + 2) { u.players = k + 2; } }
                         flabel("Grid Size", 276.);
-                        for (k, s) in (6..=10).enumerate() { if pill(&format!("{s}x{s}"), cx - 215. + k as f32 * 88., 288., 80., 40., u.size == s) { u.size = s; } }
+                        for (k, s) in (6..=10).enumerate() { if pill(&format!("{s}×{s}"), cx - 215. + k as f32 * 88., 288., 80., 40., u.size == s) { u.size = s; } }
                         field("pw", "Room Password (optional)", cx - 160., 372., 320., &mut u.pw, &mut u.focus, &typed, 20, false);
                         let mut y = 436.;
                         mode_icon(0, cx - 150., y + 11., col(DIM, 1.)); draw_text("Timed Mode", cx - 134., y + 17., 20., col(TEXT, 1.));
