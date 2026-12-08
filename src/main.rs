@@ -199,7 +199,8 @@ struct Play {
     low: bool,                       // low graphics: skip the elimination animation
     shake: Option<(f64, bool)>,      // screen shake start time, large?
     flashes: Vec<(usize, f64, u32)>, // cell index, start time, colour: ability impact rings
-    fx: Vec<Fx>, // abilities with their own web animation (Carpet Bomb, Tidal Wave, Airstrike)
+    fx: Vec<Fx>, // abilities with their own web animation
+    card_ctr: Vec<(f32, f32)>, // where each player card was drawn last frame (Blackout's bolt runs card to card)
     pops: Vec<(usize, f64, u32)>,    // exploding cells: brightness flash + ripple (as in the web version)
     pings: Vec<(usize, f64)>,        // cells that just received orbs: faint white flash
     seq: i64,
@@ -208,7 +209,22 @@ struct Play {
 }
 
 /// Ability visuals ported from the web. kind: 0 Carpet Bomb (row r), 1 Tidal Wave (column c), 2 Airstrike (cell r, c).
-struct Fx { kind: u8, t0: f64, color: u32, r: usize, c: usize }
+/// Kinds 3 Ignite (cell r, c), 4 Ember and 6 Corrode (2x2 from r, c), 5 Infect (cell r, c), 7 Overgrowth (3x3 around r, c),
+/// 8 Creep, 9 Pandemic, 10 Undertow, 11 Riptide (these four have no target), 12 Permafrost (cell r, c and its neighbours),
+/// 13 Absolute Zero, 14 Ice Wall, 15 Static Field (no target), 16 Phantom Step (destination r, c; pairs = source -> destination),
+/// 17 its source cell flash, 18 Swap (pairs = the two cells), 19 Void Rift (2x2 from r, c; `cells` are the boosted ones), 20 Encircle,
+/// 21 Detonation Wave, 22 Decay (flashes spread by distance from r, c), 23 Blackout (r = the player hit, c = the player who used it). `cells` are the ones that emit particles,
+/// `flashes` the cells that flash (with their delay in seconds) for kinds 7-11, `pairs` the Undertow drains; `seed` makes the
+/// sparks, drips and spores random but repeatable.
+#[derive(Default)]
+struct Fx { kind: u8, t0: f64, color: u32, r: usize, c: usize, cells: Vec<(usize, usize)>, seed: u64, flashes: Vec<(usize, usize, f32)>, pairs: Vec<((usize, usize), (usize, usize))> }
+
+fn rnd(seed: u64, i: u64) -> f32 {
+    let mut z = seed.wrapping_add(i.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    ((z ^ (z >> 31)) >> 40) as f32 / (1u64 << 24) as f32
+}
 
 fn ease_out(t: f32) -> f32 { 1. - (1. - t.clamp(0., 1.)).powi(2) }
 
@@ -219,9 +235,64 @@ fn clip_line(b: (f32, f32, f32, f32), x1: f32, y1: f32, x2: f32, y2: f32, th: f3
 }
 
 impl Fx {
+    /// Blackout: how dark the hit player's card is (the web's `brightness` keyframes: 0.2, 0.05 at 40 %, back to 1 over 0.6 s).
+    fn card_dark(&self, i: usize, now: f64) -> Option<f32> {
+        let t = (now - self.t0) as f32 / 0.6;
+        if self.kind != 23 || i != self.r || !(0. ..1.).contains(&t) { return None; }
+        let b = if t < 0.4 { 0.2 + (0.05 - 0.2) * ease_out(t / 0.4) } else { 0.05 + (1. - 0.05) * ease_out((t - 0.4) / 0.6) };
+        Some(1. - b)
+    }
+    /// Blackout: the darkness that sweeps over the game screen (0, 65 % at 25 %, 45 % at 60 %, 0 over 0.7 s).
+    fn overlay_alpha(&self, now: f64) -> f32 {
+        let t = (now - self.t0) as f32 / 0.7;
+        if self.kind != 23 || !(0. ..1.).contains(&t) { return 0.; }
+        if t < 0.25 { 0.65 * ease_out(t / 0.25) } else if t < 0.6 { 0.65 + (0.45 - 0.65) * ease_out((t - 0.25) / 0.35) } else { 0.45 * (1. - ease_out((t - 0.6) / 0.4)) }
+    }
+    /// Cells the single-cell flashes touch, with their start delay in seconds (the web's nrFlashCell delays).
+    fn flash_cells(&self) -> Vec<(usize, usize, f32)> {
+        match self.kind {
+            3 | 5 => vec![(self.r, self.c, 0.)],
+            4 | 6 => (0..4).map(|k| (self.r + k / 2, self.c + k % 2, (k / 2 + k % 2) as f32 * if self.kind == 4 { 0.06 } else { 0.04 })).collect(),
+            7..=23 => self.flashes.clone(),
+            _ => vec![],
+        }
+    }
+    /// The web keyframes (nr-ignite-mark, nr-ember-mark, nr-infect-mark, nr-corrode) for cell (r, c): colour, background alpha,
+    /// scale and whether the 2 px outline is still showing (it flips off halfway).
+    fn flash(&self, r: usize, c: usize, now: f64) -> Option<(u32, f32, f32, bool)> {
+        let delay = self.flash_cells().into_iter().find(|f| (f.0, f.1) == (r, c))?.2;
+        let dur = match self.kind { 8 | 10 | 16 | 18 => 0.45, 12 => 0.6, 13 => 0.7, 17 => 0.4, 20 | 22 => 0.55, _ => 0.5 };
+        let t = (now - self.t0) as f32 - delay;
+        if !(0. ..dur).contains(&t) { return None; }
+        let (t, e, lerp) = (t / dur, ease_out as fn(f32) -> f32, |a: f32, b: f32, k: f32| a + (b - a) * k);
+        Some(match self.kind {
+            3 => (0xff6633, if t < 0.5 { lerp(0.65, 0.35, e(t / 0.5)) } else { lerp(0.35, 0., e((t - 0.5) / 0.5)) }, lerp(1.1, 1., e(t)), false),
+            4 => (0xff6633, lerp(0.35, 0., e(t)), 1., t < 0.5),
+            5 => (0xaaff33, lerp(0.3, 0., e(t)), 1., t < 0.5),
+            6 => (0xaaff33, lerp(0.55, 0., e(t)), lerp(0.92, 1., e(t)), false),
+            7 => (0x1fd97a, lerp(0.5, 0., e(t)), lerp(1.1, 1., e(t)), false),
+            8 => (0x1fd97a, lerp(0.6, 0., e(t)), 1., false),
+            9 => (0x1fd97a, lerp(0.4, 0., e(t)), 1., false),
+            10 => (0x2a7fff, lerp(0.5, 0., e(t)), lerp(0.9, 1., e(t)), false),
+            11 => (0x2a7fff, lerp(0.6, 0., e(t)), lerp(1.06, 1., e(t)), false),
+            12 => (0x00ddff, if t < 0.6 { lerp(0.65, 0.25, e(t / 0.6)) } else { lerp(0.25, 0., e((t - 0.6) / 0.4)) }, lerp(1.05, 1., e(t)), false),
+            13 => (0x00b4ff, lerp(0.6, 0., e(t)), 1., false),
+            14 => (0x00ddff, lerp(0.3, 0., e(t)), 1., t < 0.5),
+            15 => (0xffcc00, lerp(0.3, 0., e(t)), 1., t < 0.5),
+            16 => (0xcc44ff, lerp(0.7, 0., e(t)), lerp(0.7, 1., e(t)), false),
+            17 => (0xcc44ff, lerp(0., 0.2, e(t)), 1., false),
+            18 => (0xcc44ff, lerp(0.55, 0., e(t)), lerp(1.08, 1., e(t)), false),
+            19 if self.cells.contains(&(r, c)) => (0xcc44ff, lerp(0.45, 0., e(t)), lerp(1.1, 1., e(t)), false),
+            19 => (0xcc44ff, lerp(0.6, 0., e(t)), lerp(0.85, 1., e(t)), false),
+            20 => (0xff6633, lerp(0.6, 0., e(t)), lerp(1.12, 1., e(t)), false),
+            21 => (0xff3355, lerp(0.6, 0., e(t)), lerp(1.08, 1., e(t)), false),
+            _ => (0xaaff33, lerp(0.5, 0., e(t)), 1., false),
+        })
+    }
     /// The cell background flash (web .nr-row-flash, .nr-col-flash, .nr-airstrike-target): colour and alpha for cell (r, c), if any.
     fn tint(&self, r: usize, c: usize, now: f64) -> Option<(u32, f32)> {
         let age = (now - self.t0) as f32;
+        if self.kind >= 3 { return self.flash(r, c, now).map(|f| (f.0, f.1)); }
         if self.kind < 2 {
             let (hit, i, hex) = if self.kind == 0 { (r == self.r, c, 0xff3355) } else { (c == self.c, r, 0x2a7fff) };
             let t = (age - i as f32 * 0.03) / 0.55; // each cell starts 30 ms after the last
@@ -233,12 +304,19 @@ impl Fx {
     }
 
     /// Canvas overlay (web nrCanvasAnim) and the Airstrike outline. `lines` is off in low graphics, where the web skips the canvas.
-    fn draw(&self, now: f64, board: Rect, cs: f32, lines: bool) {
+    fn draw(&self, now: f64, board: Rect, cs: f32, lines: bool, cards: &[(f32, f32)]) {
         let age = (now - self.t0) as f32;
         let big = (cs / 68.).max(1.);
         let b = (board.x - 8., board.y - 8., board.x + board.w + 8., board.y + board.h + 8.); // the web canvas covers the grid container
         let pc = |a: f32| col(self.color, a.clamp(0., 1.));
         let (cx, cy) = (board.x + (self.c as f32 + 0.5) * cs, board.y + (self.r as f32 + 0.5) * cs);
+        if matches!(self.kind, 4 | 5 | 14 | 15) { // CSS outline: 2 px just inside the cell edge, for the first half of the flash
+            let (rows, cols) = ((board.h / cs).round() as usize, (board.w / cs).round() as usize);
+            for (r2, c2, _) in self.flash_cells() {
+                if r2 >= rows || c2 >= cols { continue; }
+                if let Some((hex, _, _, true)) = self.flash(r2, c2, now) { rrect_lines(board.x + c2 as f32 * cs + 2., board.y + r2 as f32 * cs + 2., cs - 4., cs - 4., 5., 2., col(hex, 1.)); }
+            }
+        }
         match self.kind {
             0 if lines => {
                 let p = age / 0.48;
@@ -289,6 +367,251 @@ impl Fx {
                     }
                 }
             }
+            3 if lines => { // sparks fly up from the cell and fall back
+                let p = age / 0.5;
+                if p >= 1. { return; }
+                for i in 0..10u64 {
+                    let (x0, vx, vy, r) = (cx + (rnd(self.seed, i * 4) - 0.5) * cs * 0.4, (rnd(self.seed, i * 4 + 1) - 0.5) * 22. * big, -(28. + rnd(self.seed, i * 4 + 2) * 30.) * big, (2. + rnd(self.seed, i * 4 + 3) * 1.5) * big);
+                    draw_circle(x0 + vx * age, cy + vy * age + 60. * big * age * age, r * (1. - p * 0.6), pc((1. - p * 1.2).max(0.)));
+                }
+            }
+            4 if lines => { // four flames rise from each of your cells
+                let p = age / 0.55;
+                if p >= 1. { return; }
+                for &(r2, c2) in &self.cells {
+                    let (x, y) = (board.x + (c2 as f32 + 0.5) * cs, board.y + (r2 as f32 + 0.5) * cs);
+                    for i in 0..4 {
+                        let phase = (age * 2. + i as f32 * 0.4) % 1.;
+                        draw_circle(x + (i as f32 - 1.5) * cs * 0.18, y - cs * 0.3 - phase * cs * 0.7, (1. - phase) * 3.5 * big, pc((1. - phase) * (1. - p * 1.1)));
+                    }
+                }
+            }
+            5 if lines => { // a dashed ring that pulses, with four dots circling it
+                let p = age / 0.55;
+                if p >= 1. { return; }
+                let tau = std::f32::consts::TAU;
+                let (r, a) = (cs * (0.35 + (p * std::f32::consts::PI * 3.).sin() * 0.15), (1. - p * 1.1).max(0.));
+                let n = (tau * r / (6. * big)).floor().max(1.) as usize; // dashes: 3 on, 3 off
+                for k in 0..n {
+                    let (a0, a1) = (k as f32 * 6. * big / r, (k as f32 * 6. + 3.) * big / r);
+                    draw_line(cx + r * a0.cos(), cy + r * a0.sin(), cx + r * a1.cos(), cy + r * a1.sin(), 1.8 * big, pc(a));
+                }
+                for i in 0..4 { let an = i as f32 / 4. * tau + p * tau; draw_circle(cx + an.cos() * r, cy + an.sin() * r, 2. * big, pc(a)); }
+            }
+            6 if lines => { // three drips fall from each enemy cell, with a little tail
+                if age >= 0.65 { return; }
+                for (j, &(r2, c2)) in self.cells.iter().enumerate() {
+                    let (x0, y0) = (board.x + (c2 as f32 + 0.5) * cs, board.y + (r2 as f32 + 0.5) * cs);
+                    let (dr, dc) = ((r2 - self.r) as f32, (c2 - self.c) as f32);
+                    for i in 0..3u64 {
+                        let k = (j as u64 * 3 + i) * 3;
+                        let (x, speed, r) = (x0 + (rnd(self.seed, k) - 0.5) * cs * 0.5, (45. + rnd(self.seed, k + 1) * 35.) * big, (2. + rnd(self.seed, k + 2) * 1.5) * big);
+                        let lt = age - (i as f32 * 0.08 + dr * 0.06 + dc * 0.06);
+                        if lt <= 0. { continue; }
+                        let lp = (lt / 0.55).min(1.);
+                        let (y, a, rad) = (y0 + speed * lt + 60. * big * lt * lt, (1. - lp * 1.1).max(0.), r * (1. + lp * 0.4));
+                        draw_circle(x, y, rad, pc(a));
+                        draw_triangle(vec2(x - rad * 0.5, y - rad), vec2(x + rad * 0.5, y - rad), vec2(x, y - rad * 3.5), pc(a));
+                    }
+                }
+            }
+            7 if lines => { // eight spores burst out of each of your cells in the area
+                let p = age / 0.55;
+                if p >= 1. { return; }
+                for (j, &(r2, c2)) in self.cells.iter().enumerate() {
+                    let (x0, y0) = (board.x + (c2 as f32 + 0.5) * cs, board.y + (r2 as f32 + 0.5) * cs);
+                    for i in 0..8u64 {
+                        let k = (j as u64 * 8 + i) * 3;
+                        let (an, sp, r) = (i as f32 / 8. * std::f32::consts::TAU + rnd(self.seed, k) * 0.4, (30. + rnd(self.seed, k + 1) * 25.) * big, (2. + rnd(self.seed, k + 2) * 1.5) * big);
+                        draw_circle(x0 + an.cos() * sp * age, y0 + an.sin() * sp * age, r * (1. - p * 0.5), pc((1. - p * 1.3).max(0.)));
+                    }
+                }
+            }
+            9 if lines => { // seven dots burst out of each of your cells
+                let p = age / 0.7;
+                if p >= 1. { return; }
+                for (j, &(r2, c2)) in self.cells.iter().enumerate() {
+                    let (x0, y0) = (board.x + (c2 as f32 + 0.5) * cs, board.y + (r2 as f32 + 0.5) * cs);
+                    for i in 0..7u64 {
+                        let k = (j as u64 * 7 + i) * 2;
+                        let (an, sp, r) = (i as f32 / 7. * std::f32::consts::TAU, (38. + rnd(self.seed, k) * 28.) * big, (2.5 + rnd(self.seed, k + 1)) * big);
+                        draw_circle(x0 + an.cos() * sp * age, y0 + an.sin() * sp * age, r * (1. - p * 0.5), pc((1. - p * 1.2).max(0.)));
+                    }
+                }
+            }
+            10 if lines => { // a dashed arc from each drained cell to the cell that takes the orb, with a dot travelling along it
+                let p = age / 0.52;
+                if p >= 1. { return; }
+                let mid = |(r2, c2): (usize, usize)| (board.x + (c2 as f32 + 0.5) * cs, board.y + (r2 as f32 + 0.5) * cs);
+                for &(from, to) in &self.pairs {
+                    let ((sx, sy), (dx, dy)) = (mid(from), mid(to));
+                    let (qx, qy) = ((sx + dx) / 2. + (dy - sy) * 0.35, (sy + dy) / 2. - (dx - sx) * 0.35);
+                    let at = |t: f32| ((1. - t) * (1. - t) * sx + 2. * (1. - t) * t * qx + t * t * dx, (1. - t) * (1. - t) * sy + 2. * (1. - t) * t * qy + t * t * dy);
+                    let (mut d, mut prev) = (0f32, (sx, sy));
+                    for k in 1..=32 {
+                        let q = at(k as f32 / 32.);
+                        let len = (q.0 - prev.0).hypot(q.1 - prev.1);
+                        if ((d / (4. * big)) as i32) % 2 == 0 { draw_line(prev.0, prev.1, q.0, q.1, 1.5 * big, pc((0.45 - p * 0.45).max(0.))); } // dashes: 4 on, 4 off
+                        d += len; prev = q;
+                    }
+                    let (bx, by) = at((p * 1.4).min(1.));
+                    draw_circle(bx, by, 3.5 * big, pc((1. - p * 1.1).max(0.)));
+                }
+            }
+            11 if lines => { // three wave lines sweep in from each edge
+                let p = age / 0.6;
+                if p >= 1. { return; }
+                let (w, h) = (b.2 - b.0, b.3 - b.1);
+                for i in 0..3 {
+                    let off = (p - i as f32 * 0.12) * 1.3;
+                    if off <= 0. { continue; }
+                    let a = pc(((1. - off) * 0.7).max(0.));
+                    let (ty, lx) = (h * off * 0.5, w * off * 0.5);
+                    draw_line(b.0, b.1 + ty, b.2, b.1 + ty, 1.8 * big, a);
+                    draw_line(b.0, b.3 - ty, b.2, b.3 - ty, 1.8 * big, a);
+                    draw_line(b.0 + lx, b.1, b.0 + lx, b.3, 1.8 * big, a);
+                    draw_line(b.2 - lx, b.1, b.2 - lx, b.3, 1.8 * big, a);
+                }
+            }
+            12 if lines => { // eight ice shards and a ring grow out of the target
+                let p = age / 0.5;
+                if p >= 1. { return; }
+                let a = pc((1. - p * 1.1).max(0.));
+                for i in 0..8 {
+                    let (an, len) = (i as f32 / 8. * std::f32::consts::TAU, cs * 0.7 * p);
+                    draw_line(cx, cy, cx + an.cos() * len, cy + an.sin() * len, (if i % 2 == 0 { 1.8 } else { 1. }) * big, a);
+                }
+                draw_circle_lines(cx, cy, cs * 0.55 * p, 1.2 * big, a);
+            }
+            13 if lines => { // sixteen spikes burst from the middle of the board
+                let p = age / 0.7;
+                if p >= 1. { return; }
+                let (w, h) = (b.2 - b.0, b.3 - b.1);
+                let (mx, my) = ((b.0 + b.2) / 2., (b.1 + b.3) / 2.);
+                let (max_len, a) = (w.max(h) * 0.7 * p, pc((1. - p * 1.1).max(0.)));
+                for i in 0..16 {
+                    let an = i as f32 / 16. * std::f32::consts::TAU;
+                    let len = max_len * (0.7 + 0.3 * if i % 2 == 0 { 1. } else { 0.65 });
+                    draw_line(mx, my, mx + an.cos() * len, my + an.sin() * len, (if i % 2 == 0 { 2. } else { 1. }) * (1. - p * 0.6) * big, a);
+                    if i % 2 == 0 { // a small cross-bar at 60 % of the spike
+                        let (bx, by, bl) = (mx + an.cos() * len * 0.6, my + an.sin() * len * 0.6, len * 0.12);
+                        draw_line(bx - an.sin() * bl, by + an.cos() * bl, bx + an.sin() * bl, by - an.cos() * bl, big, a);
+                    }
+                }
+                draw_circle_lines(mx, my, w.max(h) * 0.06 * (1. + p), 1.5 * big, a);
+            }
+            14 if lines => { // a hexagon grows around each of your cells
+                let p = age / 0.55;
+                if p >= 1. { return; }
+                let a = pc((p * std::f32::consts::PI).sin().max(0.) * 0.8);
+                for &(r2, c2, _) in &self.flashes {
+                    let (x, y, rad) = (board.x + (c2 as f32 + 0.5) * cs, board.y + (r2 as f32 + 0.5) * cs, cs * (0.5 + p * 0.4));
+                    let pt = |i: usize| { let an = i as f32 / 6. * std::f32::consts::TAU - std::f32::consts::PI / 6.; (x + an.cos() * rad, y + an.sin() * rad) };
+                    for i in 0..6 { let ((x1, y1), (x2, y2)) = (pt(i), pt(i + 1)); draw_line(x1, y1, x2, y2, 1.5 * big, a); }
+                }
+            }
+            15 if lines => { // electric arcs flicker between neighbouring cells of yours
+                let p = age / 0.5;
+                if p >= 1. { return; }
+                let a = pc((p * std::f32::consts::PI).sin().max(0.) * 0.85);
+                for (k, &(from, to)) in self.pairs.iter().enumerate() {
+                    let mid = |(r2, c2): (usize, usize)| (board.x + (c2 as f32 + 0.5) * cs, board.y + (r2 as f32 + 0.5) * cs);
+                    let ((ax, ay), (bx, by)) = (mid(from), mid(to));
+                    let jitter = (rnd(self.seed, k as u64) * 6. - 3.) * big;
+                    let (qx, qy) = ((ax + bx) / 2. + jitter * (age * 1000. * 0.03).sin(), (ay + by) / 2. + jitter * (age * 1000. * 0.03).cos());
+                    let at = |t: f32| ((1. - t) * (1. - t) * ax + 2. * (1. - t) * t * qx + t * t * bx, (1. - t) * (1. - t) * ay + 2. * (1. - t) * t * qy + t * t * by);
+                    let mut prev = (ax, ay);
+                    for i in 1..=12 { let q = at(i as f32 / 12.); draw_line(prev.0, prev.1, q.0, q.1, 1.2 * big, a); prev = q; }
+                }
+            }
+            16 if lines => { // a ghost orb glides from the source to the destination, leaving a trail of 24 rings
+                let mid = |(r2, c2): (usize, usize)| (board.x + (c2 as f32 + 0.5) * cs, board.y + (r2 as f32 + 0.5) * cs);
+                let ((sx, sy), (dx, dy)) = (mid(self.pairs[0].0), mid(self.pairs[0].1));
+                if age < 0.4 {
+                    let p = (age / 0.28).min(1.);
+                    let ease = p * p * (3. - 2. * p); // CSS ease-in-out
+                    let (gx, gy, o) = (sx + (dx - sx) * ease, sy + (dy - sy) * ease, 1. - ease);
+                    draw_circle(gx, gy, cs * 0.225, pc(0x55 as f32 / 255. * o));
+                    draw_circle_lines(gx, gy, cs * 0.225, 1.5 * big, pc(o));
+                }
+                let p = age / 0.48;
+                if p < 1. {
+                    for i in 0..24 {
+                        let t = i as f32 / 23.;
+                        if p < t * 0.6 { continue; }
+                        let lp = ((p - t * 0.6) / 0.4).min(1.);
+                        draw_circle_lines(sx + (dx - sx) * t, sy + (dy - sy) * t, cs * 0.22 * (1. - t * 0.4) * (1. - lp * 0.5), 1.5 * big, pc(((1. - t * 0.65) * (1. - lp * 1.2)).max(0.)));
+                    }
+                }
+            }
+            18 if lines => { // two trails of 24 rings cross each other on curved paths
+                let p = age / 0.5;
+                if p >= 1. { return; }
+                let mid = |(r2, c2): (usize, usize)| (board.x + (c2 as f32 + 0.5) * cs, board.y + (r2 as f32 + 0.5) * cs);
+                let ((ax0, ay0), (bx0, by0)) = (mid(self.pairs[0].0), mid(self.pairs[0].1));
+                for i in 0..24 {
+                    let t = i as f32 / 23.;
+                    if p < t * 0.6 { continue; }
+                    let lp = ((p - t * 0.6) / 0.4).min(1.);
+                    let ease = if t < 0.5 { 2. * t * t } else { -1. + (4. - 2. * t) * t };
+                    let bend = (t * std::f32::consts::PI).sin() * 0.4;
+                    let (ax, ay) = (ax0 + (bx0 - ax0) * ease + (by0 - ay0) * bend, ay0 + (by0 - ay0) * ease - (bx0 - ax0) * bend);
+                    let (bx, by) = (bx0 + (ax0 - bx0) * ease - (ay0 - by0) * bend, by0 + (ay0 - by0) * ease + (ax0 - bx0) * bend);
+                    let (a, r) = (((1. - t * 0.5) * (1. - lp * 1.2)).max(0.), cs * 0.2 * (1. - t * 0.3) * (1. - lp * 0.5));
+                    draw_circle_lines(ax, ay, r, 1.5 * big, pc(a));
+                    draw_circle_lines(bx, by, r, 1.5 * big, pc(a * 0.75));
+                }
+            }
+            19 if lines => { // 28 particles spiral inward to the middle of the 2x2
+                let p = age / 0.6;
+                if p >= 1. { return; }
+                let (vx, vy) = (board.x + (self.c as f32 + 1.) * cs, board.y + (self.r as f32 + 1.) * cs);
+                for i in 0..28u64 {
+                    let (an, spin, r) = (i as f32 / 28. * std::f32::consts::TAU, 2.5 + rnd(self.seed, i * 2) * 1.5, 2. + rnd(self.seed, i * 2 + 1) * 1.5);
+                    let (cur, dist) = (an + age * spin, (1. - p * p) * 60. * big);
+                    draw_circle(vx + cur.cos() * dist, vy + cur.sin() * dist, r * big * (1. - p * 0.6), pc((1. - p * 1.1).max(0.)));
+                }
+            }
+            20 if lines => { // a fire ring closes in on each enemy cell with three or more of your cells around it
+                let p = age / 0.65;
+                if p >= 1. { return; }
+                let tau = std::f32::consts::TAU;
+                for &(r2, c2) in &self.cells {
+                    let (x, y) = (board.x + (c2 as f32 + 0.5) * cs, board.y + (r2 as f32 + 0.5) * cs);
+                    let radius = cs * 1.4 - (cs * 1.4 - cs * 0.3) * p;
+                    let a = if p < 0.8 { 1. } else { (1. - (p - 0.8) * 5.).max(0.) };
+                    let sweep = (p * 1.4).min(1.) * tau;
+                    let start = -std::f32::consts::FRAC_PI_2;
+                    let n = ((sweep / tau) * 48.).ceil().max(1.) as usize;
+                    for k in 0..n {
+                        let (a0, a1) = (start + sweep * k as f32 / n as f32, start + sweep * (k + 1) as f32 / n as f32);
+                        draw_line(x + radius * a0.cos(), y + radius * a0.sin(), x + radius * a1.cos(), y + radius * a1.sin(), (2.5 - p * 1.5) * big, pc(a));
+                    }
+                    draw_circle(x + radius * (start + sweep).cos(), y + radius * (start + sweep).sin(), 3. * big, pc(a * 0.9)); // ember at the arc's tip
+                }
+            }
+            21 if lines => { // a double shockwave ring expands from each enemy cell one orb from exploding
+                let p = age / 0.5;
+                if p >= 1. { return; }
+                let (radius, a) = (cs * 1.1 * p, (1. - p * 1.3).max(0.));
+                for &(r2, c2) in &self.cells {
+                    let (x, y) = (board.x + (c2 as f32 + 0.5) * cs, board.y + (r2 as f32 + 0.5) * cs);
+                    draw_circle_lines(x, y, radius, 2.5 * (1. - p * 0.7) * big, pc(a));
+                    draw_circle_lines(x, y, radius * 0.6, 1.5 * big, pc(a * 0.5));
+                }
+            }
+            23 if lines => { // a jagged lightning bolt from your card to the card you hit, only in the first fifth of a second
+                let p = age / 0.4;
+                let (Some(&(sx, sy)), Some(&(dx, dy))) = (cards.get(self.c), cards.get(self.r)) else { return };
+                if p > 0.5 { return; }
+                let a = (1. - p * 2.5).max(0.);
+                let mut pts = vec![(sx, sy)];
+                for i in 1..8u64 { let t = i as f32 / 8.; pts.push((sx + (dx - sx) * t + (rnd(self.seed, i * 2) - 0.5) * 40. * big, sy + (dy - sy) * t + (rnd(self.seed, i * 2 + 1) - 0.5) * 40. * big)); }
+                pts.push((dx, dy));
+                for (w, c) in [(7., pc(a * 0.25)), (2.5, pc(a)), (1., Color::new(1., 1., 1., a * 0.6))] { // glow, bolt, white core
+                    for q in pts.windows(2) { draw_line(q[0].0, q[0].1, q[1].0, q[1].1, w * big, c); }
+                }
+            }
             _ => {}
         }
     }
@@ -308,7 +631,7 @@ impl Play {
             online: None, inbox: VecDeque::new(), discs: VecDeque::new(), remote_final: None, mine: false,
             last_move: None, pending_ability: None, cmds: vec![], seq: 0, deadline: 0., notice: String::new(),
             elim_push: false, chat: vec![], chat_open: false, chat_unread: 0, chat_input: String::new(), chat_focus: "", chat_scroll: 0., chat_fs: 11.,
-            rematch: Value::Null, my_vote: None, vote_deadline: 0., left_during: false, toast: (String::new(), 0.), block: None, start_clock: 0., leave: false, after: After::Move, ambient: (0, 0., -10.), sandbox: false, gain: None, gain_commit: None, orbs_before: 0, targeting: None, flashes: vec![], fx: vec![], won_at: -1., born: -1., left_side: None, low: false, shake: None, pops: vec![], pings: vec![],
+            rematch: Value::Null, my_vote: None, vote_deadline: 0., left_during: false, toast: (String::new(), 0.), block: None, start_clock: 0., leave: false, after: After::Move, ambient: (0, 0., -10.), sandbox: false, gain: None, gain_commit: None, orbs_before: 0, targeting: None, flashes: vec![], fx: vec![], card_ctr: vec![], won_at: -1., born: -1., left_side: None, low: false, shake: None, pops: vec![], pings: vec![],
             clocks: if s.timed > 0 { vec![s.timed as f64; s.order.len()] } else { vec![] },
         }
     }
@@ -337,7 +660,7 @@ impl Play {
             last_move: None, pending_ability: None, cmds: vec![], seq: room["state"]["moveSeq"].as_i64().unwrap_or(1),
             deadline: deadline_from(&room["state"], now), notice: String::new(),
             elim_push: false, chat, chat_open: false, chat_unread: 0, chat_input: String::new(), chat_focus: "", chat_scroll: 0., chat_fs: 11.,
-            rematch: Value::Null, my_vote: None, vote_deadline: 0., left_during: false, toast: (String::new(), 0.), block: None, start_clock, leave: false, after: After::Move, ambient: (0, 0., -10.), sandbox: false, gain: None, gain_commit: None, orbs_before: 0, targeting: None, flashes: vec![], fx: vec![], won_at: -1., born: -1., left_side: None, low: false, shake: None, pops: vec![], pings: vec![],
+            rematch: Value::Null, my_vote: None, vote_deadline: 0., left_during: false, toast: (String::new(), 0.), block: None, start_clock, leave: false, after: After::Move, ambient: (0, 0., -10.), sandbox: false, gain: None, gain_commit: None, orbs_before: 0, targeting: None, flashes: vec![], fx: vec![], card_ctr: vec![], won_at: -1., born: -1., left_side: None, low: false, shake: None, pops: vec![], pings: vec![],
         }
     }
     fn color(&self, p: usize) -> u32 { COLORS[self.players[p]] }
@@ -483,9 +806,125 @@ impl Play {
     }
 
     /// Starts the web's dedicated animation for abilities that have one here; false = use the generic impact ring.
-    fn add_fx(&mut self, a: Ability, cell: Option<(usize, usize)>, color: u32, now: f64) -> bool {
-        let (kind, Some((r, c))) = (match a { Ability::CarpetBomb => 0, Ability::TidalWave => 1, Ability::Airstrike => 2, _ => return false }, cell) else { return false };
-        self.fx.push(Fx { kind, t0: now, color, r, c });
+    /// `before` is the board as it was before the ability ran: like the web, who owned what then decides the flashes.
+    fn add_fx(&mut self, a: Ability, t: Target, color: u32, who: usize, before: &[game::Cell], now: f64) -> bool {
+        let (cell, second) = (t.cell, t.second);
+        let (rows, cols) = (self.g.rows, self.g.cols);
+        let kind: u8 = match a {
+            Ability::CarpetBomb => 0, Ability::TidalWave => 1, Ability::Airstrike => 2,
+            Ability::Ignite => 3, Ability::Ember => 4, Ability::Infect => 5, Ability::Corrode => 6, Ability::Overgrowth => 7,
+            Ability::Creep => 8, Ability::Pandemic => 9, Ability::Undertow => 10, Ability::Riptide => 11,
+            Ability::Permafrost => 12, Ability::AbsoluteZero => 13, Ability::IceWall => 14, Ability::StaticField => 15,
+            Ability::PhantomStep => 16, Ability::Swap => 18, Ability::VoidRift => 19, Ability::Encircle => 20,
+            Ability::DetonationWave => 21, Ability::Decay => 22, Ability::Blackout => 23,
+            _ => return false,
+        };
+        if matches!(kind, 0..=7 | 12 | 16 | 18 | 19 | 22) && cell.is_none() { return false; }
+        if kind == 23 && t.player.is_none() { return false; }
+        if matches!(kind, 16 | 18) && second.is_none() { return false; }
+        let (r, c) = if kind == 23 { (t.player.unwrap(), who) } else { cell.unwrap_or((0, 0)) };
+        let owner = |r2: usize, c2: usize| before[r2 * cols + c2].owner;
+        let mine = |r2: usize, c2: usize| owner(r2, c2) >= 0 && owner(r2, c2) as usize == who;
+        let enemy = |r2: usize, c2: usize| owner(r2, c2) >= 0 && owner(r2, c2) as usize != who;
+        let all: Vec<(usize, usize)> = (0..rows * cols).map(|i| (i / cols, i % cols)).collect();
+        let own: Vec<(usize, usize)> = all.iter().copied().filter(|&(r2, c2)| mine(r2, c2)).collect();
+        let dist = |r2: usize, c2: usize| own.iter().map(|&(a, b)| r2.abs_diff(a) + c2.abs_diff(b)).min().unwrap_or(999) as f32;
+        let (mut cells, mut flashes, mut pairs) = (vec![], vec![], vec![]);
+        match kind {
+            // Ember flames rise from your cells in the 2x2, Corrode drips fall from the enemy ones
+            4 | 6 => cells = (0..4).map(|k| (r + k / 2, c + k % 2)).filter(|&(r2, c2)| r2 < rows && c2 < cols && if kind == 4 { mine(r2, c2) } else { enemy(r2, c2) }).collect(),
+            7 => {
+                for (dr, dc) in (-1..=1).flat_map(|dr| (-1..=1).map(move |dc| (dr, dc))) {
+                    let (r2, c2) = (r as i32 + dr, c as i32 + dc);
+                    if r2 < 0 || c2 < 0 || r2 as usize >= rows || c2 as usize >= cols { continue; }
+                    let (r2, c2) = (r2 as usize, c2 as usize);
+                    flashes.push((r2, c2, ((dr as i32).abs() + (dc as i32).abs()) as f32 * 0.025));
+                    if mine(r2, c2) { cells.push((r2, c2)); }
+                }
+                if cells.is_empty() { cells.push((r, c)); } // no cell of yours in the area: the spores start at the target
+            }
+            8 => for &(r2, c2) in &all { // empty cells and 1-orb enemy cells next to one of yours
+                let o = before[r2 * cols + c2];
+                if (o.owner == -1 || (enemy(r2, c2) && o.count == 1)) && game::neighbors(rows, cols, r2, c2).iter().any(|&(a, b)| mine(a, b)) { flashes.push((r2, c2, dist(r2, c2) * 0.04)); }
+            },
+            9 => { for &(r2, c2) in &all { if enemy(r2, c2) { flashes.push((r2, c2, dist(r2, c2) * 0.045)); } } cells = own.clone(); }
+            10 => for &(r2, c2) in &all {
+                let o = before[r2 * cols + c2];
+                if !enemy(r2, c2) || o.count == 0 { continue; }
+                let mut adj: Vec<(usize, usize)> = game::neighbors(rows, cols, r2, c2).into_iter().filter(|&(a, b)| mine(a, b)).collect();
+                adj.sort_by_key(|&(a, b)| before[a * cols + b].count); // the weakest neighbour takes the orb (stable, like the web)
+                if let Some(&to) = adj.first() { pairs.push(((r2, c2), to)); flashes.push((r2, c2, (r2 + c2) as f32 * 0.02)); }
+            },
+            12 => { // the target at once, its neighbours 80 ms later
+                flashes.push((r, c, 0.));
+                for (a, b) in game::neighbors(rows, cols, r, c) { flashes.push((a, b, 0.08)); }
+            }
+            13 => for &(r2, c2) in &all { // enemy cells one orb from exploding, rippling out from the middle of the board
+                if enemy(r2, c2) && before[r2 * cols + c2].count as i32 >= game::crit(rows, cols, r2, c2) as i32 - 1 {
+                    flashes.push((r2, c2, ((r2 as f32 - rows as f32 / 2.).abs() + (c2 as f32 - cols as f32 / 2.).abs()) * 0.04));
+                }
+            },
+            14 | 15 => {
+                for &(r2, c2) in &own { flashes.push((r2, c2, (r2 + c2) as f32 * 0.018)); }
+                if kind == 15 { // one arc per pair of neighbouring cells of yours
+                    for &(r2, c2) in &own { for (a, b) in game::neighbors(rows, cols, r2, c2) { if mine(a, b) && a * cols + b > r2 * cols + c2 { pairs.push(((r2, c2), (a, b))); } } }
+                }
+            }
+            21 => for &(r2, c2) in &all { // enemy cells one orb from exploding
+                if enemy(r2, c2) && before[r2 * cols + c2].count as i32 == game::crit(rows, cols, r2, c2) as i32 - 1 { flashes.push((r2, c2, (r2 + c2) as f32 * 0.018)); cells.push((r2, c2)); }
+            },
+            22 => { // spreads through the enemy cells touching the target, 55 ms per step
+                let mut seen = vec![false; rows * cols];
+                seen[r * cols + c] = true;
+                flashes.push((r, c, 0.));
+                let mut queue = std::collections::VecDeque::from([(r, c, 0u32)]);
+                while let Some((a, b, d)) = queue.pop_front() {
+                    for (na, nb) in game::neighbors(rows, cols, a, b) {
+                        if seen[na * cols + nb] || !enemy(na, nb) { continue; }
+                        seen[na * cols + nb] = true;
+                        flashes.push((na, nb, (d + 1) as f32 * 0.055));
+                        queue.push_back((na, nb, d + 1));
+                    }
+                }
+            }
+            16 | 18 => { // the source (second click) and the destination (first click)
+                let (src, dst) = (second.unwrap(), (r, c));
+                pairs.push((src, dst));
+                if kind == 18 { flashes.push((src.0, src.1, 0.)); }
+                flashes.push((dst.0, dst.1, 0.));
+            }
+            19 => for (dr, dc) in [(0, 0), (0, 1), (1, 0), (1, 1)] { // the 2x2: yours get a boost flash, the rest the erase flash
+                let (r2, c2) = (r + dr, c + dc);
+                if r2 >= rows || c2 >= cols { continue; }
+                flashes.push((r2, c2, (dr + dc) as f32 * 0.04));
+                if mine(r2, c2) { cells.push((r2, c2)); }
+            },
+            20 => {
+                let n8 = |r2: usize, c2: usize| (-1i32..=1).flat_map(|dr| (-1i32..=1).map(move |dc| (dr, dc))).filter(|&(dr, dc)| (dr, dc) != (0, 0)).filter(|&(dr, dc)| {
+                    let (a, b) = (r2 as i32 + dr, c2 as i32 + dc);
+                    a >= 0 && b >= 0 && (a as usize) < rows && (b as usize) < cols && mine(a as usize, b as usize)
+                }).count();
+                for &(r2, c2) in &all {
+                    if !enemy(r2, c2) { continue; }
+                    let n = n8(r2, c2);
+                    if n >= 1 { flashes.push((r2, c2, (r2 + c2) as f32 * 0.018)); }
+                    if n >= 3 { cells.push((r2, c2)); }
+                }
+            }
+            11 => {
+                let edge = |f: &dyn Fn(usize) -> (usize, usize), n: usize| (0..n).any(|i| { let (a, b) = f(i); mine(a, b) });
+                let (top, bot, left, right) = (edge(&|i| (0, i), cols), edge(&|i| (rows - 1, i), cols), edge(&|i| (i, 0), rows), edge(&|i| (i, cols - 1), rows));
+                for &(r2, c2) in &all {
+                    if (r2 == 0 && top) || (r2 == rows - 1 && bot) || (c2 == 0 && left) || (c2 == cols - 1 && right) { flashes.push((r2, c2, (r2 + c2) as f32 * 0.018)); }
+                }
+            }
+            _ => {}
+        }
+        if kind == 16 { // the source cell fades out on its own timer
+            let src = second.unwrap();
+            self.fx.push(Fx { kind: 17, t0: now, color, flashes: vec![(src.0, src.1, 0.)], ..Default::default() });
+        }
+        self.fx.push(Fx { kind, t0: now, color, r, c, cells, seed: now.to_bits(), flashes, pairs });
         true
     }
 
@@ -495,7 +934,7 @@ impl Play {
         let Ok(flow) = self.g.activate(a, t) else { return };
         sfx.ability(a);
         let c = COLORS[self.players[cur]];
-        if !self.add_fx(a, t.cell, c, now) {
+        if !self.add_fx(a, t, c, cur, &before, now) {
             for (i, (b, a2)) in before.iter().zip(self.g.grid.iter()).enumerate() { if b != a2 { self.flashes.push((i, now, c)); } }
             if let Some((r, cc)) = t.cell { self.flashes.push((r * self.g.cols + cc, now, c)); }
         }
@@ -542,7 +981,7 @@ impl Play {
     fn update(&mut self, now: f64, dt: f64, board: Rect, sfx: &mut Sfx) {
         if self.sandbox { if let Some(nr) = &mut self.g.nr { for m in nr.meter.iter_mut() { *m = METER_MAX; } } }
         self.flashes.retain(|f| now - f.1 < 0.7);
-        self.fx.retain(|f| now - f.t0 < 1.0);
+        self.fx.retain(|f| now - f.t0 < 1.6); // Pandemic's far cells start up to 0.7 s late
         self.pops.retain(|f| now - f.1 < 0.4);
         self.pings.retain(|f| now - f.1 < 0.25);
         if self.g.over && !self.won_sfx && matches!(self.phase, Phase::Idle) { self.won_sfx = true; sfx.win(); }
@@ -566,7 +1005,8 @@ impl Play {
                                 if let Some(a) = nr::Ability::from_id(d["pendingAbility"]["abilId"].as_str().unwrap_or("")) { sfx.ability(a); }
                                 let c = COLORS[self.players[(pi as usize).min(self.players.len() - 1)]];
                                 let tc = match (d["pendingAbility"]["target"]["r"].as_u64(), d["pendingAbility"]["target"]["c"].as_u64()) { (Some(r), Some(cc)) => Some((r as usize, cc as usize)), _ => None };
-                                let own_fx = nr::Ability::from_id(d["pendingAbility"]["abilId"].as_str().unwrap_or("")).map_or(false, |a| self.add_fx(a, tc, c, now));
+                                let sc2 = match (d["pendingAbility"]["secondTarget"]["r"].as_u64(), d["pendingAbility"]["secondTarget"]["c"].as_u64()) { (Some(r), Some(cc)) => Some((r as usize, cc as usize)), _ => None };
+                                let own_fx = nr::Ability::from_id(d["pendingAbility"]["abilId"].as_str().unwrap_or("")).map_or(false, |a| self.add_fx(a, Target { cell: tc, second: sc2, player: d["pendingAbility"]["target"]["targetPlayer"].as_u64().map(|x| x as usize) }, c, pi as usize, &before, now));
                                 if !own_fx {
                                     for (i, (b, a2)) in before.iter().zip(self.g.grid.iter()).enumerate() { if b != a2 { self.flashes.push((i, now, c)); } }
                                     if let Some((r, cc)) = tc { self.flashes.push((r * self.g.cols + cc, now, c)); }
@@ -702,7 +1142,11 @@ impl Play {
                 let big = (cs / 68.).max(1.);
                 if own && st.skin == 0 && !st.low_gfx { ui::shadow(gx, gy, gs, gs, col(cur, 1.), 10. * big, 2. * big); } // web: box-shadow 0 0 10px 2px, under the cell
                 rrect(gx, gy, gs, gs, 5., col(if hover { 0x111125 } else { 0x090914 }, 1.));
-                for f in &self.fx { if let Some((hex, a)) = f.tint(r, c, now) { rrect(gx, gy, gs, gs, 5., col(hex, a)); } } // web CSS flash, under the orbs
+                for f in &self.fx { if let Some((hex, a)) = f.tint(r, c, now) { // web CSS flash, under the orbs; Ignite and Corrode also pulse the cell's scale
+                    let sc = f.flash(r, c, now).map_or(1., |x| x.2);
+                    let k = gs * (1. - sc) / 2.;
+                    rrect(gx + k, gy + k, gs * sc, gs * sc, 5. * sc, col(hex, a));
+                } }
                 if own {
                     let (b, cc) = (col(0x111122, 1.), col(cur, 1.));
                     rrect(gx, gy, gs, gs, 5., col(cur, 0.08));
@@ -856,7 +1300,7 @@ impl Play {
                 }
             }
         }
-        for f in &self.fx { f.draw(now, board, cs, !st.low_gfx); }
+        for f in &self.fx { f.draw(now, board, cs, !st.low_gfx, &self.card_ctr); }
         for &(i, t0, c) in self.flashes.iter().filter(|_| !st.low_gfx) {
             let age = ((now - t0) / 0.6) as f32;
             if age >= 1. { continue; }
@@ -1624,6 +2068,10 @@ async fn main() {
                         }
                     }
                 }
+                p.card_ctr = (0..p.players.len()).map(|i| (w / 2. - n * sp / 2. + sp / 2. + i as f32 * sp, cy0 + chh / 2.)).collect();
+                for (i, &(ccx, ccy)) in p.card_ctr.iter().enumerate() { // Blackout: the hit player's card goes dark
+                    for f in &p.fx { if let Some(a) = f.card_dark(i, now) { rrect(ccx - cw / 2., ccy - chh / 2., cw, chh, 8., col(0, a)); } }
+                }
                 if let Some(i) = cycle { p.cycle_color(i); }
                 p.draw(now, board, &st);
                 // combo (web #combo-side): CHAIN / number / COMBO right of the grid; bumps on change, fades 1 s after the chain
@@ -1729,6 +2177,7 @@ async fn main() {
                 }
                 if nuke && button("Roster", w / 2. - 55., by + 52., 110., 32., GRAY) { roster.open = true; }
                 if nuke { mode_icon(2, w / 2. - 38., by + 68., col(DIM, 1.)); }
+                for f in &p.fx { let a = f.overlay_alpha(now); if a > 0. { draw_rectangle(0., 0., w, h, col(0, a)); } } // Blackout: darkness sweeps over the game screen, under the chat panel
                 if p.online.is_some() {
                     let live = !show_settings && !p.rematch_ui(); // the settings panel and the rematch overlay sit above the chat
                     let (mx, my) = mouse_position();
@@ -2224,12 +2673,200 @@ mod tests {
         assert!(f.tint(3, 0, 0.6).is_none(), "gone after 0.55 s");
         let (a0, a1) = (f.tint(3, 0, 0.0).unwrap().1, f.tint(3, 0, 0.3).unwrap().1);
         assert!((a0 - 0.55).abs() < 1e-6 && a1 < a0);
-        let col_fx = Fx { kind: 1, t0: 0., color: 0, r: 0, c: 5 };
+        let col_fx = Fx { kind: 1, c: 5, ..Default::default() };
         assert_eq!(col_fx.tint(2, 5, 0.06).map(|t| t.0), Some(0x2a7fff));
         assert!(col_fx.tint(2, 4, 0.06).is_none());
-        let air = Fx { kind: 2, t0: 0., color: 0, r: 1, c: 1 };
+        let air = Fx { kind: 2, r: 1, c: 1, ..Default::default() };
         assert!((air.tint(1, 1, 0.0).unwrap().1 - 0.4).abs() < 1e-6);
         assert!(air.tint(1, 1, 0.36).unwrap().1 < 0.11 && air.tint(0, 1, 0.1).is_none());
+    }
+
+    #[test]
+    fn single_cell_effects_follow_the_web_keyframes() {
+        let ign = Fx { kind: 3, r: 2, c: 2, ..Default::default() };
+        let f0 = ign.flash(2, 2, 0.).unwrap();
+        assert_eq!((f0.0, f0.3), (0xff6633, false));
+        assert!((f0.1 - 0.65).abs() < 1e-6 && (f0.2 - 1.1).abs() < 1e-6, "starts at 65 % and scale 1.1");
+        assert!((ign.flash(2, 2, 0.25).unwrap().1 - 0.35).abs() < 1e-6, "35 % at the halfway keyframe");
+        assert!(ign.flash(2, 2, 0.5).is_none() && ign.flash(2, 3, 0.1).is_none());
+        let emb = Fx { kind: 4, r: 1, c: 1, ..Default::default() };
+        assert_eq!(emb.flash_cells().iter().map(|f| (f.0, f.1)).collect::<Vec<_>>(), vec![(1, 1), (1, 2), (2, 1), (2, 2)]);
+        assert!(emb.flash(1, 1, 0.1).unwrap().3 && !emb.flash(1, 1, 0.3).unwrap().3, "the outline lasts half the flash");
+        assert!(emb.flash(2, 2, 0.1).is_none() && emb.flash(2, 2, 0.15).is_some(), "the far corner starts 120 ms late");
+        let cor = Fx { kind: 6, r: 0, c: 0, ..Default::default() };
+        assert!((cor.flash(0, 0, 0.).unwrap().2 - 0.92).abs() < 1e-6 && cor.flash(0, 0, 0.25).unwrap().2 > 0.97);
+        assert_eq!(cor.flash(0, 0, 0.).unwrap().0, 0xaaff33);
+    }
+
+    #[test]
+    fn ember_flames_and_corrode_drips_pick_the_right_cells() {
+        let mut p = nuke_play(vec![0, 1]);
+        let cols = p.g.cols;
+        p.g.grid[0] = game::Cell { owner: 0, count: 1 };
+        p.g.grid[1] = game::Cell { owner: 1, count: 2 };
+        p.g.grid[cols] = game::Cell { owner: -1, count: 0 };
+        p.g.grid[cols + 1] = game::Cell { owner: 1, count: 1 };
+        let g = p.g.grid.clone();
+        assert!(p.add_fx(Ability::Ember, Target { cell: Some((0, 0)), second: None, ..Default::default() }, 0xff6633, 0, &g, 0.));
+        assert!(p.add_fx(Ability::Corrode, Target { cell: Some((0, 0)), second: None, ..Default::default() }, 0xaaff33, 0, &g, 0.));
+        assert!(p.add_fx(Ability::Ignite, Target { cell: Some((0, 0)), second: None, ..Default::default() }, 0xff6633, 0, &g, 0.));
+        assert!(p.add_fx(Ability::Infect, Target { cell: Some((0, 1)), second: None, ..Default::default() }, 0xaaff33, 0, &g, 0.));
+        assert_eq!(p.fx[0].cells, vec![(0, 0)], "flames only from your own cells");
+        assert_eq!(p.fx[1].cells, vec![(0, 1), (1, 1)], "drips only from enemy cells");
+        assert!(p.fx[2].cells.is_empty() && p.fx[3].cells.is_empty());
+        assert!(!p.add_fx(Ability::Decay, Target { cell: None, second: None, ..Default::default() }, 0, 0, &g, 0.), "other abilities keep the generic ring for now");
+    }
+
+    #[test]
+    fn area_effects_pick_their_cells_from_the_board_before_the_ability() {
+        let mut p = nuke_play(vec![0, 1]);
+        let (rows, cols) = (p.g.rows, p.g.cols);
+        for c in p.g.grid.iter_mut() { *c = game::Cell { owner: -1, count: 0 }; }
+        let mut set = |p: &mut Play, r: usize, c: usize, owner: i8, count: u8| p.g.grid[r * cols + c] = game::Cell { owner, count };
+        set(&mut p, 2, 2, 0, 3); set(&mut p, 1, 2, 0, 1); set(&mut p, 1, 3, 0, 1); // yours
+        set(&mut p, 2, 3, 1, 1); set(&mut p, 3, 2, 1, 4); set(&mut p, 5, 5, 1, 2); // theirs
+        let g = p.g.grid.clone();
+        let delay = |f: &Fx, r: usize, c: usize| f.flashes.iter().find(|x| (x.0, x.1) == (r, c)).map(|x| x.2);
+        // Creep claims empty and 1-orb enemy cells next to yours, 40 ms per step from your nearest cell
+        assert!(p.add_fx(Ability::Creep, Target { cell: None, second: None, ..Default::default() }, 0x1fd97a, 0, &g, 0.));
+        let creep = p.fx.pop().unwrap();
+        assert!(delay(&creep, 2, 3).is_some() && delay(&creep, 3, 2).is_none() && delay(&creep, 5, 5).is_none());
+        assert!(creep.flashes.iter().all(|f| (f.2 - 0.04).abs() < 1e-6));
+        // Pandemic flashes every enemy cell, 45 ms per step from your nearest cell, and bursts from yours
+        assert!(p.add_fx(Ability::Pandemic, Target { cell: None, second: None, ..Default::default() }, 0x1fd97a, 0, &g, 0.));
+        let pan = p.fx.pop().unwrap();
+        assert_eq!(pan.cells.len(), 3);
+        assert!((delay(&pan, 2, 3).unwrap() - 0.045).abs() < 1e-6 && (delay(&pan, 5, 5).unwrap() - 0.27).abs() < 1e-6 && delay(&pan, 2, 2).is_none());
+        // Undertow: each enemy cell touching yours drains into your weakest neighbour
+        assert!(p.add_fx(Ability::Undertow, Target { cell: None, second: None, ..Default::default() }, 0x2a7fff, 0, &g, 0.));
+        let ut = p.fx.pop().unwrap();
+        assert_eq!(ut.pairs.len(), 2);
+        assert!(ut.pairs.contains(&((2, 3), (1, 3))) && ut.pairs.contains(&((3, 2), (2, 2))));
+        // Riptide flashes only the edges you hold: none yet, then the whole top row
+        assert!(p.add_fx(Ability::Riptide, Target { cell: None, second: None, ..Default::default() }, 0x2a7fff, 0, &g, 0.));
+        assert!(p.fx.pop().unwrap().flashes.is_empty());
+        set(&mut p, 0, 4, 0, 1);
+        let g2 = p.g.grid.clone();
+        assert!(p.add_fx(Ability::Riptide, Target { cell: None, second: None, ..Default::default() }, 0x2a7fff, 0, &g2, 0.));
+        let rip = p.fx.pop().unwrap();
+        assert_eq!(rip.flashes.len(), cols);
+        assert!((delay(&rip, 0, 3).unwrap() - 0.054).abs() < 1e-6 && delay(&rip, rows - 1, 0).is_none());
+        // Overgrowth: the 3x3 around the target (clipped at the edge), spores from your cells in it or else the target
+        assert!(p.add_fx(Ability::Overgrowth, Target { cell: Some((2, 2)), second: None, ..Default::default() }, 0x1fd97a, 0, &g, 0.));
+        let og = p.fx.pop().unwrap();
+        assert_eq!(og.flashes.len(), 9);
+        assert!((delay(&og, 3, 3).unwrap() - 0.05).abs() < 1e-6 && delay(&og, 2, 2) == Some(0.));
+        assert_eq!(og.cells.len(), 3);
+        assert!(p.add_fx(Ability::Overgrowth, Target { cell: Some((0, 0)), second: None, ..Default::default() }, 0x1fd97a, 0, &g, 0.));
+        let og = p.fx.pop().unwrap();
+        assert_eq!((og.flashes.len(), og.cells.clone()), (4, vec![(0, 0)]));
+        assert!(!p.add_fx(Ability::Overgrowth, Target { cell: None, second: None, ..Default::default() }, 0, 0, &g, 0.), "Overgrowth needs a target");
+    }
+
+    #[test]
+    fn freeze_and_shield_effects_pick_their_cells() {
+        let mut p = nuke_play(vec![0, 1]);
+        let (rows, cols) = (p.g.rows, p.g.cols);
+        for c in p.g.grid.iter_mut() { *c = game::Cell { owner: -1, count: 0 }; }
+        let mut set = |p: &mut Play, r: usize, c: usize, owner: i8, count: u8| p.g.grid[r * cols + c] = game::Cell { owner, count };
+        set(&mut p, 3, 3, 0, 1); set(&mut p, 3, 4, 0, 1); set(&mut p, 5, 0, 0, 1); // yours: a pair and a loner
+        set(&mut p, 0, 0, 1, 1); set(&mut p, 4, 4, 1, 2); set(&mut p, 1, 1, 1, 3); // theirs: corner at 1 of 2, inner at 2 of 4, inner at 3 of 4
+        let g = p.g.grid.clone();
+        let delay = |f: &Fx, r: usize, c: usize| f.flashes.iter().find(|x| (x.0, x.1) == (r, c)).map(|x| x.2);
+        // Absolute Zero flashes enemy cells one orb from exploding, rippling out from the board's middle
+        assert!(p.add_fx(Ability::AbsoluteZero, Target { cell: None, second: None, ..Default::default() }, 0x00b4ff, 0, &g, 0.));
+        let az = p.fx.pop().unwrap();
+        assert!(delay(&az, 0, 0).is_some() && delay(&az, 1, 1).is_some() && delay(&az, 4, 4).is_none() && delay(&az, 3, 3).is_none());
+        let far = ((rows as f32 / 2.) + (cols as f32 / 2.)) * 0.04;
+        assert!((delay(&az, 0, 0).unwrap() - far).abs() < 1e-5);
+        // Ice Wall and Static Field flash every cell of yours; Static Field adds one arc per neighbouring pair
+        assert!(p.add_fx(Ability::IceWall, Target { cell: None, second: None, ..Default::default() }, 0x00ddff, 0, &g, 0.));
+        let iw = p.fx.pop().unwrap();
+        assert_eq!(iw.flashes.len(), 3);
+        assert!((delay(&iw, 3, 3).unwrap() - 0.108).abs() < 1e-6);
+        assert!(iw.flash(3, 3, 0.12).unwrap().3 && !iw.flash(3, 3, 0.37).unwrap().3, "the outline lasts half the flash");
+        assert!(p.add_fx(Ability::StaticField, Target { cell: None, second: None, ..Default::default() }, 0xffcc00, 0, &g, 0.));
+        let sf = p.fx.pop().unwrap();
+        assert_eq!((sf.flashes.len(), sf.pairs.clone()), (3, vec![((3, 3), (3, 4))]));
+        // Permafrost: the target at once, its neighbours 80 ms later (fewer at a corner)
+        assert!(p.add_fx(Ability::Permafrost, Target { cell: Some((1, 1)), second: None, ..Default::default() }, 0x00ddff, 0, &g, 0.));
+        let pf = p.fx.pop().unwrap();
+        assert_eq!(pf.flashes.len(), 5);
+        assert_eq!((delay(&pf, 1, 1), delay(&pf, 1, 2)), (Some(0.), Some(0.08)));
+        assert!(p.add_fx(Ability::Permafrost, Target { cell: Some((0, 0)), second: None, ..Default::default() }, 0x00ddff, 0, &g, 0.));
+        assert_eq!(p.fx.pop().unwrap().flashes.len(), 3);
+        assert!(pf.flash(1, 1, 0.3).unwrap().1 < 0.65 && pf.flash(1, 1, 0.61).is_none(), "0.6 s long");
+        assert!(!p.add_fx(Ability::Permafrost, Target { cell: None, second: None, ..Default::default() }, 0, 0, &g, 0.), "Permafrost needs a target");
+    }
+
+    #[test]
+    fn movement_effects_pick_their_cells() {
+        let mut p = nuke_play(vec![0, 1]);
+        let cols = p.g.cols;
+        for c in p.g.grid.iter_mut() { *c = game::Cell { owner: -1, count: 0 }; }
+        let mut set = |p: &mut Play, r: usize, c: usize, owner: i8, count: u8| p.g.grid[r * cols + c] = game::Cell { owner, count };
+        set(&mut p, 2, 2, 0, 1); set(&mut p, 2, 3, 0, 1); set(&mut p, 3, 2, 0, 2); // yours
+        set(&mut p, 3, 3, 1, 1); set(&mut p, 1, 1, 1, 3); set(&mut p, 5, 5, 1, 1); // theirs
+        let g = p.g.grid.clone();
+        let has = |f: &Fx, r: usize, c: usize| f.flashes.iter().any(|x| (x.0, x.1) == (r, c));
+        // Phantom Step: the destination flashes with the effect, the source on its own timer
+        assert!(p.add_fx(Ability::PhantomStep, Target { cell: Some((0, 0)), second: Some((2, 2)), ..Default::default() }, 0xcc44ff, 0, &g, 0.));
+        let (dst, src) = (p.fx.pop().unwrap(), p.fx.pop().unwrap());
+        assert_eq!((src.kind, dst.kind, dst.pairs.clone()), (17, 16, vec![((2, 2), (0, 0))]));
+        assert!(has(&dst, 0, 0) && has(&src, 2, 2) && !has(&dst, 2, 2));
+        assert!((dst.flash(0, 0, 0.).unwrap().2 - 0.7).abs() < 1e-6, "the destination pops in from scale 0.7");
+        assert!(src.flash(2, 2, 0.39).is_some() && src.flash(2, 2, 0.41).is_none(), "the source fades for 0.4 s");
+        // Swap needs both cells and flashes both
+        assert!(!p.add_fx(Ability::Swap, Target { cell: Some((0, 0)), second: None, ..Default::default() }, 0, 0, &g, 0.));
+        assert!(p.add_fx(Ability::Swap, Target { cell: Some((0, 0)), second: Some((5, 5)), ..Default::default() }, 0xcc44ff, 0, &g, 0.));
+        let sw = p.fx.pop().unwrap();
+        assert!(has(&sw, 0, 0) && has(&sw, 5, 5) && sw.pairs == vec![((5, 5), (0, 0))]);
+        // Void Rift: the 2x2 flashes, yours with the boost look and the rest with the erase look
+        assert!(p.add_fx(Ability::VoidRift, Target { cell: Some((2, 2)), second: None, ..Default::default() }, 0xcc44ff, 0, &g, 0.));
+        let vr = p.fx.pop().unwrap();
+        assert_eq!(vr.flashes.len(), 4);
+        assert_eq!(vr.cells, vec![(2, 2), (2, 3), (3, 2)]);
+        assert!((vr.flash(2, 2, 0.).unwrap().1 - 0.45).abs() < 1e-6 && (vr.flash(3, 3, 0.08).unwrap().1 - 0.6).abs() < 1e-6, "boost 45 %, erase 60 %");
+        assert!((vr.flash(3, 3, 0.08).unwrap().2 - 0.85).abs() < 1e-6, "erase shrinks to 0.85 first");
+        assert!(p.add_fx(Ability::VoidRift, Target { cell: Some((5, 5)), second: None, ..Default::default() }, 0, 0, &g, 0.));
+        assert_eq!(p.fx.pop().unwrap().flashes.len(), 1, "clipped at the board edge");
+        // Encircle flashes enemy cells with one of your cells around them (8 directions), rings at three or more
+        assert!(p.add_fx(Ability::Encircle, Target { cell: None, second: None, ..Default::default() }, 0xff6633, 0, &g, 0.));
+        let en = p.fx.pop().unwrap();
+        assert!(has(&en, 3, 3) && has(&en, 1, 1) && !has(&en, 5, 5) && !has(&en, 2, 2));
+        assert_eq!(en.cells, vec![(3, 3)], "(3,3) has three of yours around it, (1,1) only one");
+        assert!((en.flash(3, 3, (3 + 3) as f64 * 0.018 + 0.001).unwrap().2 - 1.12).abs() < 0.01);
+    }
+
+    #[test]
+    fn full_board_effects_follow_the_web() {
+        let mut p = nuke_play(vec![0, 1]);
+        let cols = p.g.cols;
+        for c in p.g.grid.iter_mut() { *c = game::Cell { owner: -1, count: 0 }; }
+        let mut set = |p: &mut Play, r: usize, c: usize, owner: i8, count: u8| p.g.grid[r * cols + c] = game::Cell { owner, count };
+        set(&mut p, 0, 0, 0, 1);
+        set(&mut p, 1, 1, 1, 3); set(&mut p, 1, 2, 1, 1); set(&mut p, 1, 3, 1, 2); set(&mut p, 4, 4, 1, 1); // theirs
+        let g = p.g.grid.clone();
+        let delay = |f: &Fx, r: usize, c: usize| f.flashes.iter().find(|x| (x.0, x.1) == (r, c)).map(|x| x.2);
+        // Detonation Wave: only enemy cells one orb from exploding, rippling by (r + c) x 18 ms
+        assert!(p.add_fx(Ability::DetonationWave, Target::default(), 0xff3355, 0, &g, 0.));
+        let dw = p.fx.pop().unwrap();
+        assert_eq!(dw.cells, vec![(1, 1)]);
+        assert!((delay(&dw, 1, 1).unwrap() - 0.036).abs() < 1e-6 && delay(&dw, 1, 2).is_none());
+        // Decay spreads through the connected enemy cells, 55 ms per step, and not to cells that are cut off
+        assert!(p.add_fx(Ability::Decay, Target { cell: Some((1, 1)), ..Default::default() }, 0xaaff33, 0, &g, 0.));
+        let dc = p.fx.pop().unwrap();
+        assert_eq!((delay(&dc, 1, 1), delay(&dc, 1, 2)), (Some(0.), Some(0.055)));
+        assert!((delay(&dc, 1, 3).unwrap() - 0.11).abs() < 1e-6 && delay(&dc, 4, 4).is_none() && delay(&dc, 0, 0).is_none());
+        assert!(!p.add_fx(Ability::Decay, Target::default(), 0, 0, &g, 0.), "Decay needs a target");
+        // Blackout: the hit player's card goes dark, the screen is swept by darkness
+        assert!(!p.add_fx(Ability::Blackout, Target::default(), 0, 0, &g, 0.));
+        assert!(p.add_fx(Ability::Blackout, Target { player: Some(1), ..Default::default() }, 0xff3355, 0, &g, 0.));
+        let bo = p.fx.pop().unwrap();
+        assert_eq!((bo.r, bo.c), (1, 0));
+        assert!((bo.card_dark(1, 0.).unwrap() - 0.8).abs() < 1e-6 && bo.card_dark(0, 0.).is_none(), "only the hit player's card");
+        assert!((bo.card_dark(1, 0.24).unwrap() - 0.95).abs() < 1e-6 && bo.card_dark(1, 0.61).is_none());
+        assert!(bo.overlay_alpha(0.).abs() < 1e-6 && (bo.overlay_alpha(0.175) - 0.65).abs() < 1e-4 && (bo.overlay_alpha(0.42) - 0.45).abs() < 1e-4 && bo.overlay_alpha(0.71) == 0.);
     }
 
     #[test]
