@@ -146,8 +146,8 @@ impl Intro {
 }
 
 // ---- screens ----
-impl Setup { fn fresh() -> Self { Setup { modes: [0; 8], order: vec![], rows: 8, cols: 8, custom: false, timed: 0, nuclear: false, nr_t: -10. } } }
-struct Setup { modes: [u8; 8], order: Vec<usize>, rows: usize, cols: usize, custom: bool, timed: u32, nuclear: bool, nr_t: f64 } // timed: 0 off, else seconds per player // modes: 0 off, 1 human, 2 AI, 3 hard AI
+impl Setup { fn fresh() -> Self { Setup { modes: [0; 8], order: vec![], rows: 8, cols: 8, custom: false, timed: 0, nuclear: false, nr_t: -10., grid_t: -10. } } }
+struct Setup { modes: [u8; 8], order: Vec<usize>, rows: usize, cols: usize, custom: bool, timed: u32, nuclear: bool, nr_t: f64, grid_t: f64 } // timed: 0 off, else seconds per player // modes: 0 off, 1 human, 2 AI, 3 hard AI
 
 #[derive(PartialEq, Clone, Copy)]
 enum After { Move, Ability, TurnStart } // what ends the current chain: a move, an ability, or a start-of-round ignite
@@ -218,6 +218,8 @@ struct Play {
 /// sparks, drips and spores random but repeatable.
 #[derive(Default)]
 struct Fx { kind: u8, t0: f64, color: u32, r: usize, c: usize, cells: Vec<(usize, usize)>, seed: u64, flashes: Vec<(usize, usize, f32)>, pairs: Vec<((usize, usize), (usize, usize))> }
+
+thread_local! { static LAST_HINT: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) }; }
 
 fn rnd(seed: u64, i: u64) -> f32 {
     let mut z = seed.wrapping_add(i.wrapping_mul(0x9E37_79B9_7F4A_7C15));
@@ -1408,7 +1410,7 @@ fn field(id: &'static str, label: &str, x: f32, y: f32, w: f32, buf: &mut String
     }
     draw_spaced(Face::Mono, &label.to_uppercase(), x, y - 10., 12., 0.2, col(DIM, 1.)); // web field-label
     rrect(x, y, w, 40., 9., col(0x0a0a16, 1.));
-    rrect_lines(x, y, w, 40., 9., 1.5, if on { col(0x9933ff, 0.8) } else { col(ui::BORDER, 1.) });
+    rrect_lines(x, y, w, 40., 9., 1.5, ui::anim_color(0xC400 + (id.as_ptr() as u64 & 0xFFFFF) * 4, if on { col(0x9933ff, 0.8) } else { col(ui::BORDER, 1.) }, 0.18, ui::EASE)); // .18s focus fade
     let cursor = if on && (get_time() * 2.) as i64 % 2 == 0 { "|" } else { "" };
     let masked = label == "Password Required"; // the web's join password is type=password
     let ph = match (id, label) { ("name", _) => "Enter a name…", ("code", _) => "ABC123", ("pw", "Password Required") => "Enter room password", ("pw", _) => "Leave blank for public room", _ => "" };
@@ -1588,8 +1590,10 @@ async fn main() {
             }
         }
 
-        if roster.open {
+        let rt = ui::anim(0xB600, roster.open as u8 as f32, 0.36, ui::SMOOTH_OUT); // #roster-overlay: opacity 360ms, so it fades in and out
+        if roster.open || rt > 0.01 {
             roster.frame(now, w, h);
+            if rt < 0.99 { draw_rectangle(0., 0., w, h, col(0x0a0a0c, 1. - rt)); }
             music.play(wanted, now);
             music.tick(now, st.music);
             next_frame().await;
@@ -1622,9 +1626,10 @@ async fn main() {
                         draw_circle(bx, by, 28., c);
                         let (t, sz) = match m { 1 => ((setup.order.iter().position(|&x| x == i).unwrap_or(0) + 1).to_string(), 22.), 2 => ("AI".to_string(), 14.), _ => ("H".to_string(), 14.) };
                         spaced_c(Face::Black, &t, bx, by + sz * 0.35, sz, 0., WHITE);
-                        if m >= 2 {
-                            let bc = col(if m == 2 { 0xcc44ff } else { 0xff3355 }, 1.);
-                            draw_circle(bx + 20., by + 20., 9., col(0x1a1a2e, 1.));
+                        let ba = ui::anim(0xC500 + i as u64, (m >= 2) as u8 as f32, 0.15, ui::EASE); // .ai-badge: opacity .15s
+                        if ba > 0.01 {
+                            let bc = col(if m == 3 { 0xff3355 } else { 0xcc44ff }, ba);
+                            draw_circle(bx + 20., by + 20., 9., col(0x1a1a2e, ba));
                             draw_circle_lines(bx + 20., by + 20., 9., 1.5, bc);
                             spaced_c(Face::Bold, "AI", bx + 20., by + 23.5, 9., 0., bc);
                         }
@@ -1647,7 +1652,9 @@ async fn main() {
                 // grid size: pills, or rows x cols steppers (4-16) with Custom Grid
                 draw_spaced(Face::Mono, "GRID SIZE", ix, y0 + 262., 11., 0.22, dim);
                 let py = y0 + 276.;
-                if !setup.custom {
+                let gdt = (now - setup.grid_t) as f32;
+                let show_custom = if gdt < 0.14 { !setup.custom } else { setup.custom };
+                if !show_custom {
                     let pw = (iw - 28.) / 5.;
                     for (k, s) in (6..=10).enumerate() {
                         if pill(&format!("{s}×{s}"), ix + k as f32 * (pw + 7.), py, pw, 38., setup.rows == s) { setup.rows = s; setup.cols = s; }
@@ -1664,6 +1671,9 @@ async fn main() {
                     }
                 }
 
+                let cover = if gdt < 0.14 { ui::bezier(ui::FAST_IN, gdt / 0.14) } else if gdt < 0.36 { 1. - ui::bezier(ui::SMOOTH_OUT, (gdt - 0.14) / 0.22) } else { 0. };
+                if cover > 0.01 { draw_rectangle(ix - 6., py - 4., iw + 12., 48., col(ui::CARD, cover)); } // fades the row out and in (the scale part is skipped)
+
                 // mode toggles
                 for (k, label) in ["Timed Mode", "Custom Grid", "Nuclear Reaction"].into_iter().enumerate() {
                     let ry = y0 + 345. + 32. * k as f32;
@@ -1673,7 +1683,7 @@ async fn main() {
                     if toggle(ix + iw - 52., ry - 11., on) {
                         match k {
                             0 => setup.timed = if on { 0 } else { 60 },
-                            1 => { setup.custom = !on; if !on { setup.rows = 8; setup.cols = 8; } } // turning it off keeps the size, like the web
+                            1 => { setup.custom = !on; setup.grid_t = now; if !on { setup.rows = 8; setup.cols = 8; } } // turning it off keeps the size, like the web
                             _ => {
                                 setup.nuclear = !on; setup.nr_t = now;
                                 if !on { for i in 0..8 { if setup.modes[i] >= 2 { setup.modes[i] = 0; setup.order.retain(|&x| x != i); } } }
@@ -1701,7 +1711,7 @@ async fn main() {
                 draw_line(w / 2. + 24., dy, ix + iw, dy, 1., col(0x1e1e3a, 1.));
                 spaced_c(Face::Mono, "OR", w / 2., dy + 4., 11., 0.16, dim);
                 let oy = y0 + 528.;
-                if button("Online Multiplayer", ix, oy, iw, 46., col(0x2a7fff, 1.)) {
+                if ui::button_grad("Online Multiplayer", ix, oy, iw, 46., &ui::grad_blue()) {
                     if net.is_none() { net = Some(Net::new()); }
                     next = Some(Screen::Online(Box::new(OnlineUi::new(&st.name))));
                 }
@@ -1769,7 +1779,7 @@ async fn main() {
                     Stage::Name => {
                         field("name", "Your Username", cx - 160., 230., 320., &mut u.name, &mut u.focus, &typed, 16, false);
                         if u.focus.is_empty() { u.focus = "name"; }
-                        if button("Continue", cx - 80., 300., 160., 48., col(0x1fd97a, 1.)) {
+                        if button("Continue", cx - 80., 300., 160., 48., WHITE) {
                             if u.name.trim().is_empty() { u.name_err = true; }
                             else { st.name = u.name.trim().to_string(); st.save(); u.stage = Stage::Menu; u.status.clear(); u.name_err = false; }
                         }
@@ -1790,8 +1800,8 @@ async fn main() {
                         draw_text(&st.name, x0 + l1, 276., 20., col(0xcc44ff, 1.));
                         if button("Change", x0 + l1 + l2 + 12., 258., 70., 26., GRAY) { u.stage = Stage::Name; u.focus = "name"; u.name = st.name.clone(); }
                         if button("Create room", cx - 130., 306., 260., 52., WHITE) { u.stage = Stage::Create; u.status.clear(); }
-                        if button("Join with code", cx - 130., 372., 260., 52., WHITE) { u.stage = Stage::Join; u.status.clear(); u.focus = "code"; u.need_pw = false; u.pw.clear(); }
-                        if button(if u.busy { "Searching…" } else { "Join random room" }, cx - 130., 438., 260., 52., WHITE) && !u.busy {
+                        if ui::button_grad("Join with code", cx - 130., 372., 260., 52., &ui::grad_green()) { u.stage = Stage::Join; u.status.clear(); u.focus = "code"; u.need_pw = false; u.pw.clear(); }
+                        if ui::button_grad(if u.busy { "Searching…" } else { "Join random room" }, cx - 130., 438., 260., 52., &ui::grad_yellow()) && !u.busy {
                             u.busy = true; u.status = "Searching for open rooms…".into();
                             n.send(Cmd::Random { name: st.name.clone() });
                         }
@@ -1818,7 +1828,7 @@ async fn main() {
                         mode_icon(2, cx - 150., y + 11., col(DIM, 1.)); draw_text("Nuclear Reaction", cx - 134., y + 17., 20., col(TEXT, 1.));
                         if toggle(cx + 120., y, u.nuclear) { u.nuclear = !u.nuclear; }
                         y += 50.;
-                        if button(if u.busy { "Creating…" } else { "Create Room" }, cx - 110., y, 220., 52., col(0x1fd97a, 1.)) && !u.busy {
+                        if button(if u.busy { "Creating…" } else { "Create Room" }, cx - 110., y, 220., 52., WHITE) && !u.busy {
                             u.busy = true;
                             n.send(Cmd::Create { rows: u.size, cols: u.size, players: u.players, timed: u.timed, nuclear: u.nuclear, name: st.name.clone(), password: u.pw.clone() });
                         }
@@ -1831,7 +1841,7 @@ async fn main() {
                             field("pw", "Password Required", cx - 160., 320., 320., &mut u.pw, &mut u.focus, &typed, 20, false);
                         }
                         let jy = if u.need_pw { 390. } else { 310. };
-                        if button(if u.busy { "Joining…" } else { "Join Room" }, cx - 110., jy, 220., 52., col(0x1fd97a, 1.)) && !u.busy {
+                        if button(if u.busy { "Joining…" } else { "Join Room" }, cx - 110., jy, 220., 52., WHITE) && !u.busy {
                             u.busy = true;
                             n.send(Cmd::Join { code: u.code.clone(), password: u.pw.clone(), name: st.name.clone() });
                         }
@@ -1864,8 +1874,10 @@ async fn main() {
                             let slot = slots.get(i).filter(|s| !s.is_null());
                             let mine = slot.is_some() && i == u.slot;
                             let sc = slot.and_then(|s| s["color"].as_str()).map(hex_color).unwrap_or(col(DIM, 1.));
-                            rrect(rx, y, rw, rh, 8., if slot.is_some() { Color::new(0.035 + sc.r * 0.07, 0.035 + sc.g * 0.07, 0.078 + sc.b * 0.07, 1.) } else { col(0x090914, 1.) });
-                            rrect_lines(rx, y, rw, rh, 8., 1.5, if slot.is_some() { sc } else { col(ui::BORDER, 1.) });
+                            let sc = ui::anim_color(0xC300 + i as u64 * 4, sc, 0.2, ui::EASE); // .ol-slot-dot: .2s
+                            let kb = 0xC200 + i as u64 * 8; // .ol-player-slot: all .25s
+                            rrect(rx, y, rw, rh, 8., ui::anim_color(kb, if slot.is_some() { Color::new(0.035 + sc.r * 0.07, 0.035 + sc.g * 0.07, 0.078 + sc.b * 0.07, 1.) } else { col(0x090914, 1.) }, 0.25, ui::EASE));
+                            rrect_lines(rx, y, rw, rh, 8., 1.5, ui::anim_color(kb + 4, if slot.is_some() { sc } else { col(ui::BORDER, 1.) }, 0.25, ui::EASE));
                             let (dx, dy) = (rx + 24., y + rh / 2.);
                             if slot.is_some() { draw_circle(dx, dy, 11., Color::new(sc.r, sc.g, sc.b, 0.18)); draw_circle(dx, dy, 6., sc); } else { draw_circle_lines(dx, dy, 6., 2., col(DIM, 1.)); }
                             let nm = slot.and_then(|s| s["name"].as_str()).map(String::from).unwrap_or_else(|| NAMES[i].to_string());
@@ -1902,7 +1914,7 @@ async fn main() {
                         y += 6.;
                         if u.host {
                             let ok = filled >= 2 && prefix == filled;
-                            if button(if ok { "Start Game" } else if filled >= 2 { "Empty seat in the middle" } else { "Waiting for players" }, cx - 130., y, 260., 52., if ok { col(0x1fd97a, 1.) } else { GRAY }) && ok {
+                            if button(if ok { "Start Game" } else if filled >= 2 { "Empty seat in the middle" } else { "Waiting for players" }, cx - 130., y, 260., 52., if ok { WHITE } else { GRAY }) && ok {
                                 let timers = if u.room["config"]["timedMode"] == true { vec![u.room["config"]["timedSeconds"].as_f64().unwrap_or(60.); filled] } else { vec![] };
                                 let mut g = Game::new(u.room["config"]["rows"].as_u64().unwrap_or(8) as usize, u.room["config"]["cols"].as_u64().unwrap_or(8) as usize, filled);
                                 if u.room["config"]["nuclearMode"] == true {
@@ -2027,7 +2039,7 @@ async fn main() {
                     if let Some(nr) = &p.g.nr {
                         let bw = cw - 16.;
                         rrect(x - bw / 2., cy0 + 112., bw, 6., 3., col(0x222238, a));
-                        let frac = (nr.meter[i] as f32 / METER_MAX as f32).clamp(0., 1.);
+                        let frac = ui::anim(0xB300 + i as u64, (nr.meter[i] as f32 / METER_MAX as f32).clamp(0., 1.), 0.3, ui::EASE); // .nr-meter-bar: width .3s ease
                         if frac > 0.04 { rrect(x - bw / 2., cy0 + 112., bw * frac, 6., 3., tint(a * if ready { 0.5 + 0.5 * pulse(now as f32, 1.2, 0.) } else { 1. })); }
                         if let Some(ab) = p.g.current_ability(i) { text_c(ab.name(), x, cy0 + 135., 12., if ready { tint(a) } else { col(0x8888aa, a) }); }
                         if nr.surge[i] > 0 && !dead { text_c(&format!("Surge ×{}", nr.surge[i]), x, cy0 + 148., 12., tint(a)); }
@@ -2087,12 +2099,12 @@ async fn main() {
                     let cyy = board.y + board.h / 2. + sy;
                     let bage = ((now - combo_vis.2) / 0.3) as f32;
                     let bs = if bage < 1. { 1. + 0.42 * if bage < 0.45 { bage / 0.45 } else { (1. - bage) / 0.55 } } else { 1. };
-                    let cc = combo_vis.1;
+                    let cc = ui::anim_color(0xB400, col(combo_vis.1, 1.), 0.15, ui::EASE); // #combo-num: color .15s
                     spaced_c(Face::Mono, "CHAIN", cx, cyy - 34., 10., 0.22, col(DIM, ca));
                     let (num, nsz) = (combo_vis.0.to_string(), 42. * bs);
                     let (ntw, nby) = (spaced_width(Face::Black, &num, nsz, 0.), cyy + 14. + 42. * (bs - 1.) * 0.35);
-                    if !st.low_gfx { for (sg, a) in [(18., 0.333), (9., 0.6)] { ui::text_halo(cx - ntw / 2., nby - nsz * 0.72, ntw, nsz * 0.72, col(cc, a * ca), sg); } }
-                    spaced_c(Face::Black, &num, cx, nby, nsz, 0., col(cc, ca));
+                    if !st.low_gfx { for (sg, a) in [(18., 0.333), (9., 0.6)] { ui::text_halo(cx - ntw / 2., nby - nsz * 0.72, ntw, nsz * 0.72, Color::new(cc.r, cc.g, cc.b, a * ca), sg); } }
+                    spaced_c(Face::Black, &num, cx, nby, nsz, 0., Color::new(cc.r, cc.g, cc.b, ca));
                     spaced_c(Face::Bold, "COMBO", cx, cyy + 38., 11., 0.18, col(DIM, ca));
                 }
                 // "X left the game" side panel for 3.5 s, left of the grid
@@ -2127,7 +2139,8 @@ async fn main() {
                         rrect(bx, byy, bw, 6., 3., Color::new(1., 1., 1., 0.08));
                         let frac = (left / TURN_SECS).clamp(0., 1.) as f32;
                         let urgent = left <= 10.;
-                        let bc = if urgent { col(0xff3355, 0.75 + 0.25 * pulse(now as f32, 0.8, 0.)) } else { col(p.color(cur), 1.) };
+                        let base = ui::anim_color(0xB200, if urgent { col(0xff3355, 1.) } else { col(p.color(cur), 1.) }, 0.4, ui::EASE); // #turn-timer-bar: background .4s
+                        let bc = if urgent { Color::new(base.r, base.g, base.b, 0.75 + 0.25 * pulse(now as f32, 0.8, 0.)) } else { base };
                         if frac > 0.01 { if !st.low_gfx { ui::shadow(bx, byy, bw * frac, 6., col(TEXT, 1.), 6., 0.); } rrect(bx, byy, bw * frac, 6., 3., bc); }
                     }
                     for i in 0..p.players.len() {
@@ -2146,6 +2159,7 @@ async fn main() {
                         let ai = match p.ai[cur] { 3 => " (Hard AI)", 2 => " (AI)", _ => "" };
                         (format!("{nm}{ai} — Turn {}", p.g.turn + 1).to_uppercase(), col(p.color(cur), 1.))
                     };
+                    let bc = ui::anim_color(0xB100, bc, 0.25, ui::EASE); // #turn-banner: all .25s, so the colour glides from player to player
                     let tw = ui::spaced_width(Face::Bold, &s, 14., 0.16);
                     let (bw, bh) = (tw + 40., 30.);
                     let (bx, byy) = (w / 2. - bw / 2., base + 2.);
@@ -2169,11 +2183,14 @@ async fn main() {
                 }
 
                 let by = board.y + side + 8. + 24.;
-                if let (true, Some(t)) = (nuke, &p.targeting) { // clicking your own card cancels (the card says so)
-                    let s = t.ability.target_hint(t.phase);
+                let hint = if let (true, Some(t)) = (nuke, &p.targeting) { Some(t.ability.target_hint(t.phase).to_string()) } else { None }; // clicking your own card cancels (the card says so)
+                let ha = ui::anim(0xB500, hint.is_some() as u8 as f32, 0.15, ui::EASE); // #nr-targeting-bar: opacity .15s, so the hint fades out with its last words
+                if let Some(s) = &hint { LAST_HINT.with(|l| *l.borrow_mut() = s.clone()); }
+                if ha > 0.01 {
+                    let s = hint.unwrap_or_else(|| LAST_HINT.with(|l| l.borrow().clone()));
                     let bw = (measure_text(&s, None, 14, 1.).width + 28.).min(w - 20.);
-                    rrect(w / 2. - bw / 2., tb, bw, 22., 6., Color::new(1., 1., 1., 0.07));
-                    text_c(&s, w / 2., tb + 16., 14., col(DIM, 1.));
+                    rrect(w / 2. - bw / 2., tb, bw, 22., 6., Color::new(1., 1., 1., 0.07 * ha));
+                    text_c(&s, w / 2., tb + 16., 14., col(DIM, ha));
                 }
                 if nuke && button("Roster", w / 2. - 55., by + 52., 110., 32., GRAY) { roster.open = true; }
                 if nuke { mode_icon(2, w / 2. - 38., by + 68., col(DIM, 1.)); }
@@ -2286,7 +2303,7 @@ async fn main() {
                 mode_icon(if online { 17 } else { 11 }, w / 2. - 102., by + 22., col(DIM, 1.));
                 if online && p.chat_unread > 0 { let (dx, dy) = (w / 2. - 86.5, by + 6.5); draw_circle(dx, dy, 7., col(0xff3355, 0.3)); draw_circle(dx, dy, 3.5, col(0xff3355, 1.)); } // web #chat-icon-dot
                 let sure = ng_at.map_or(false, |t| now - t < 3.);
-                if button(if sure { "Confirm?" } else { "New Game" }, w / 2. - 70., by, 140., 44., if sure { col(0xff3355, 1.) } else { GRAY }) {
+                if ui::button_danger(if sure { "Confirm?" } else { "New Game" }, w / 2. - 70., by, 140., 44., sure) {
                     if sure { exit = true; } else { ng_at = Some(now); }
                 }
                 if button("", w / 2. + 80., by, 44., 44., GRAY) { show_settings = true; }
@@ -2628,7 +2645,7 @@ mod tests {
     }
 
     fn nuke_play(order: Vec<usize>) -> Play {
-        let setup = Setup { modes: [1; 8], order, rows: 6, cols: 6, custom: false, timed: 0, nuclear: true, nr_t: -10. };
+        let setup = Setup { modes: [1; 8], order, rows: 6, cols: 6, custom: false, timed: 0, nuclear: true, nr_t: -10., grid_t: -10. };
         Play::new(&setup)
     }
 
@@ -2722,7 +2739,7 @@ mod tests {
         let mut p = nuke_play(vec![0, 1]);
         let (rows, cols) = (p.g.rows, p.g.cols);
         for c in p.g.grid.iter_mut() { *c = game::Cell { owner: -1, count: 0 }; }
-        let mut set = |p: &mut Play, r: usize, c: usize, owner: i8, count: u8| p.g.grid[r * cols + c] = game::Cell { owner, count };
+        let set = |p: &mut Play, r: usize, c: usize, owner: i8, count: u8| p.g.grid[r * cols + c] = game::Cell { owner, count };
         set(&mut p, 2, 2, 0, 3); set(&mut p, 1, 2, 0, 1); set(&mut p, 1, 3, 0, 1); // yours
         set(&mut p, 2, 3, 1, 1); set(&mut p, 3, 2, 1, 4); set(&mut p, 5, 5, 1, 2); // theirs
         let g = p.g.grid.clone();
@@ -2768,7 +2785,7 @@ mod tests {
         let mut p = nuke_play(vec![0, 1]);
         let (rows, cols) = (p.g.rows, p.g.cols);
         for c in p.g.grid.iter_mut() { *c = game::Cell { owner: -1, count: 0 }; }
-        let mut set = |p: &mut Play, r: usize, c: usize, owner: i8, count: u8| p.g.grid[r * cols + c] = game::Cell { owner, count };
+        let set = |p: &mut Play, r: usize, c: usize, owner: i8, count: u8| p.g.grid[r * cols + c] = game::Cell { owner, count };
         set(&mut p, 3, 3, 0, 1); set(&mut p, 3, 4, 0, 1); set(&mut p, 5, 0, 0, 1); // yours: a pair and a loner
         set(&mut p, 0, 0, 1, 1); set(&mut p, 4, 4, 1, 2); set(&mut p, 1, 1, 1, 3); // theirs: corner at 1 of 2, inner at 2 of 4, inner at 3 of 4
         let g = p.g.grid.clone();
@@ -2804,7 +2821,7 @@ mod tests {
         let mut p = nuke_play(vec![0, 1]);
         let cols = p.g.cols;
         for c in p.g.grid.iter_mut() { *c = game::Cell { owner: -1, count: 0 }; }
-        let mut set = |p: &mut Play, r: usize, c: usize, owner: i8, count: u8| p.g.grid[r * cols + c] = game::Cell { owner, count };
+        let set = |p: &mut Play, r: usize, c: usize, owner: i8, count: u8| p.g.grid[r * cols + c] = game::Cell { owner, count };
         set(&mut p, 2, 2, 0, 1); set(&mut p, 2, 3, 0, 1); set(&mut p, 3, 2, 0, 2); // yours
         set(&mut p, 3, 3, 1, 1); set(&mut p, 1, 1, 1, 3); set(&mut p, 5, 5, 1, 1); // theirs
         let g = p.g.grid.clone();
@@ -2843,7 +2860,7 @@ mod tests {
         let mut p = nuke_play(vec![0, 1]);
         let cols = p.g.cols;
         for c in p.g.grid.iter_mut() { *c = game::Cell { owner: -1, count: 0 }; }
-        let mut set = |p: &mut Play, r: usize, c: usize, owner: i8, count: u8| p.g.grid[r * cols + c] = game::Cell { owner, count };
+        let set = |p: &mut Play, r: usize, c: usize, owner: i8, count: u8| p.g.grid[r * cols + c] = game::Cell { owner, count };
         set(&mut p, 0, 0, 0, 1);
         set(&mut p, 1, 1, 1, 3); set(&mut p, 1, 2, 1, 1); set(&mut p, 1, 3, 1, 2); set(&mut p, 4, 4, 1, 1); // theirs
         let g = p.g.grid.clone();

@@ -13,6 +13,7 @@ pub const PALETTE: [&str; 8] = ["#ff3355", "#2a7fff", "#1fd97a", "#ffcc00", "#cc
 
 /// Sentinel error: the room has a password and none was given yet.
 pub const NEEDS_PW: &str = "needs-password";
+const SEARCH_ERR: &str = "Error searching rooms. Please try again."; // the web's message for any failure while looking for a random room
 
 pub enum Cmd {
     Create { rows: usize, cols: usize, players: usize, timed: u32, nuclear: bool, name: String, password: String },
@@ -269,7 +270,7 @@ impl Worker {
             Cmd::Join { code, password, name } => {
                 let code = code.trim().to_uppercase();
                 if code.len() < 4 { return Err("Please enter a valid room code.".into()); }
-                let room = self.get(&format!("rooms/{code}"))?;
+                let room = self.get(&format!("rooms/{code}")).map_err(|_| "Could not reach server. Check your connection.".to_string())?;
                 if room.is_null() { return Err("Room not found. Check the code and try again.".into()); }
                 if room["status"] != "lobby" { return Err("This game has already started.".into()); }
                 if room["hasPassword"] == true {
@@ -281,10 +282,11 @@ impl Worker {
                 self.enter_lobby(code, slot, false);
             }
             Cmd::Random { name } => {
+                let search = |e: String| { let _ = e; SEARCH_ERR.to_string() };
                 let rooms = match self.get("rooms?orderBy=%22status%22&equalTo=%22lobby%22") {
                     Ok(v) => v,
                     Err(_) => { // no .indexOn rule: list every code, check statuses in parallel, then fetch the lobbies
-                        let codes = self.get("rooms?shallow=true")?;
+                        let codes = self.get("rooms?shallow=true").map_err(search)?;
                         let keys: Vec<String> = codes.as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
                         let chunk = (keys.len() / 12).max(1);
                         let lobbies: Vec<String> = std::thread::scope(|s| {
@@ -299,6 +301,7 @@ impl Worker {
                         Value::Object(m)
                     }
                 };
+                if rooms.as_object().map_or(true, |o| o.is_empty()) { return Err("No open rooms found. Try creating one!".into()); } // no lobby at all
                 let mut open: Vec<(String, usize)> = vec![];
                 if let Some(o) = rooms.as_object() {
                     for (code, room) in o {
@@ -306,9 +309,9 @@ impl Worker {
                         if let Some(s) = Self::open_slot(room) { open.push((code.clone(), s)); }
                     }
                 }
-                if open.is_empty() { return Err("No open rooms found. Try creating one!".into()); }
+                if open.is_empty() { return Err("No public rooms available. Create one!".into()); } // lobbies exist, none public with a free seat
                 let (code, slot) = open[(now_ms() as usize) % open.len()].clone();
-                if !self.claim(&code, slot, &name)? { return Err("Room was taken — try again!".into()); }
+                if !self.claim(&code, slot, &name).map_err(search)? { return Err("Room was taken — try again!".into()); }
                 self.enter_lobby(code, slot, false);
             }
             Cmd::CycleColor => {
@@ -420,6 +423,35 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
         }
         panic!("timed out waiting for event");
+    }
+
+    fn err_of(net: &Net) -> String {
+        for _ in 0..80 {
+            while let Some(e) = net.poll() { if let Evt::Err(m) = e { return m; } }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("no error arrived");
+    }
+
+    /// Needs the fake server too (see below): the join and random-join failures say what the web says.
+    #[test]
+    #[ignore]
+    fn failures_use_the_webs_messages() {
+        let db = std::env::var("CR_DB").unwrap();
+        let n = Net::new();
+        n.send(Cmd::Random { name: "A".into() });
+        assert_eq!(err_of(&n), "No open rooms found. Try creating one!", "no lobby at all");
+        let host = Net::new();
+        host.send(Cmd::Create { rows: 6, cols: 6, players: 2, timed: 0, nuclear: false, name: "H".into(), password: "pw".into() });
+        wait(&host, |e| matches!(e, Evt::Joined { .. }));
+        n.send(Cmd::Random { name: "A".into() });
+        assert_eq!(err_of(&n), "No public rooms available. Create one!", "a lobby exists but it needs a password");
+        std::env::set_var("CR_DB", "http://127.0.0.1:1"); // nothing listens there
+        n.send(Cmd::Random { name: "A".into() });
+        assert_eq!(err_of(&n), "Error searching rooms. Please try again.");
+        n.send(Cmd::Join { code: "ABCD".into(), password: String::new(), name: "A".into() });
+        assert_eq!(err_of(&n), "Could not reach server. Check your connection.");
+        std::env::set_var("CR_DB", db);
     }
 
     /// Needs the fake server: python3 tools/fake_rtdb.py 9099 &  then

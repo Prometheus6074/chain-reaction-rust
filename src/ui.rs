@@ -78,11 +78,13 @@ pub fn logo(text: &str, cx: f32, baseline: f32, size: f32, alpha: f32, glow: boo
 }
 
 // ---- rounded rectangles (convex, so a triangle fan from the centre has no overlap) ----
-fn rr_points(x: f32, y: f32, w: f32, h: f32, r: f32) -> Vec<Vec2> {
+fn rr_points(x: f32, y: f32, w: f32, h: f32, r: f32) -> Vec<Vec2> { rr_points_sel(x, y, w, h, r, [true; 4]) }
+/// Rounded rectangle outline where `sel` picks which corners are rounded: top-right, bottom-right, bottom-left, top-left.
+fn rr_points_sel(x: f32, y: f32, w: f32, h: f32, r: f32, sel: [bool; 4]) -> Vec<Vec2> {
     let r = r.min(w / 2.).min(h / 2.);
     let mut p = Vec::with_capacity(28);
-    for (cx, cy, a0) in [(x + w - r, y + r, -PI / 2.), (x + w - r, y + h - r, 0.), (x + r, y + h - r, PI / 2.), (x + r, y + r, PI)] {
-        for k in 0..=6 { let a = a0 + k as f32 / 6. * PI / 2.; p.push(vec2(cx + r * a.cos(), cy + r * a.sin())); }
+    for (i, (cx, cy, a0, kx, ky)) in [(x + w - r, y + r, -PI / 2., x + w, y), (x + w - r, y + h - r, 0., x + w, y + h), (x + r, y + h - r, PI / 2., x, y + h), (x + r, y + r, PI, x, y)].into_iter().enumerate() {
+        if sel[i] { for k in 0..=6 { let a = a0 + k as f32 / 6. * PI / 2.; p.push(vec2(cx + r * a.cos(), cy + r * a.sin())); } } else { p.push(vec2(kx, ky)); }
     }
     p
 }
@@ -95,9 +97,19 @@ pub fn rrect_lines(x: f32, y: f32, w: f32, h: f32, r: f32, th: f32, c: Color) {
     for i in 0..p.len() { let q = p[(i + 1) % p.len()]; draw_line(p[i].x, p[i].y, q.x, q.y, th, c); }
 }
 /// Diagonal (135deg) gradient fill from `c0` to `c1`.
-fn rrect_grad(x: f32, y: f32, w: f32, h: f32, r: f32, c0: Color, c1: Color) {
-    let at = |p: Vec2| { let t = ((p.x - x) + (p.y - y)) / (w + h); Color::new(c0.r + (c1.r - c0.r) * t, c0.g + (c1.g - c0.g) * t, c0.b + (c1.b - c0.b) * t, c0.a + (c1.a - c0.a) * t) };
-    let pts = rr_points(x, y, w, h, r);
+/// CSS gradients blend in premultiplied colour, so a faint accent fading into a solid dark tint stays dark instead of going bright.
+fn grad_at(c0: Color, c1: Color, t: f32) -> Color {
+    let t = t.clamp(0., 1.);
+    let a = c0.a + (c1.a - c0.a) * t;
+    if a <= 0.0001 { return Color::new(c0.r, c0.g, c0.b, 0.); }
+    let m = |p: f32, q: f32| (p * c0.a + (q * c1.a - p * c0.a) * t) / a;
+    Color::new(m(c0.r, c1.r), m(c0.g, c1.g), m(c0.b, c1.b), a)
+}
+fn rrect_grad(x: f32, y: f32, w: f32, h: f32, r: f32, c0: Color, c1: Color) { rrect_grad_sel(x, y, w, h, r, [true; 4], c0, c1) }
+/// 135 degree gradient (top-left to bottom-right) in a rounded rectangle; `sel` as in rr_points_sel.
+fn rrect_grad_sel(x: f32, y: f32, w: f32, h: f32, r: f32, sel: [bool; 4], c0: Color, c1: Color) {
+    let at = |p: Vec2| grad_at(c0, c1, ((p.x - x) + (p.y - y)) / (w + h));
+    let pts = rr_points_sel(x, y, w, h, r, sel);
     let m = vec2(x + w / 2., y + h / 2.);
     let mut vertices = vec![Vertex::new(m.x, m.y, 0., 0., 0., at(m))];
     vertices.extend(pts.iter().map(|&p| Vertex::new(p.x, p.y, 0., 0., 0., at(p))));
@@ -306,20 +318,66 @@ pub fn card(x: f32, y: f32, w: f32, h: f32) {
     rrect_lines(x, y, w, h, 14., 1.5, col(BORDER, 1.));
 }
 
+// ---- CSS-style transitions: a value that glides to its target over a duration along a cubic-bezier curve ----
+pub const EASE: [f32; 4] = [0.25, 0.1, 0.25, 1.]; // CSS `ease`, the default
+pub const EASE_OUT: [f32; 4] = [0., 0., 0.58, 1.];
+pub const OVERSHOOT: [f32; 4] = [0.34, 1.56, 0.64, 1.]; // springs past the target, then settles
+pub const SMOOTH_OUT: [f32; 4] = [0.22, 1., 0.36, 1.];
+pub const FAST_IN: [f32; 4] = [0.4, 0., 1., 1.];
+/// CSS cubic-bezier timing function: progress p (0..1 of the time) to progress of the value.
+pub fn bezier(c: [f32; 4], p: f32) -> f32 {
+    let cubic = |a: f32, b: f32, t: f32| 3. * a * (1. - t) * (1. - t) * t + 3. * b * (1. - t) * t * t + t * t * t;
+    let (mut lo, mut hi) = (0f32, 1f32);
+    for _ in 0..24 { let mid = (lo + hi) / 2.; if cubic(c[0], c[2], mid) < p { lo = mid } else { hi = mid } }
+    cubic(c[1], c[3], (lo + hi) / 2.)
+}
+#[derive(Clone, Copy)]
+struct Tr { from: f32, to: f32, t0: f64, last: f64 }
+thread_local! { static LAST_TIMED: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) }; }
+thread_local! { static ANIMS: std::cell::RefCell<std::collections::HashMap<u64, Tr>> = std::cell::RefCell::new(std::collections::HashMap::new()); }
+/// The value stored under `key`, moving toward `target` over `dur` seconds along `curve`. A new key starts at its target
+/// (a widget appearing does not animate), and so does one that was not drawn for half a second.
+pub fn anim(key: u64, target: f32, dur: f32, curve: [f32; 4]) -> f32 {
+    let now = get_time();
+    ANIMS.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.len() > 600 { m.retain(|_, e| now - e.last < 5.); }
+        let e = m.entry(key).or_insert(Tr { from: target, to: target, t0: now, last: now });
+        if now - e.last > 0.5 { *e = Tr { from: target, to: target, t0: now, last: now }; }
+        e.last = now;
+        let at = |e: &Tr| e.from + (e.to - e.from) * bezier(curve, (((now - e.t0) as f32) / dur.max(0.001)).clamp(0., 1.));
+        if (e.to - target).abs() > 1e-4 { let v = at(e); *e = Tr { from: v, to: target, t0: now, last: now }; }
+        at(e)
+    })
+}
+fn wkey(salt: u64, x: f32, y: f32, w: f32, h: f32) -> u64 {
+    let q = |v: f32| v.round() as i64 as u64;
+    salt.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ q(x) ^ q(y).rotate_left(16) ^ q(w).rotate_left(32) ^ q(h).rotate_left(48)
+}
+/// 0..1 hover progress of the widget at this rect (the web's `transition: all .2s` on hover).
+fn hover_t(x: f32, y: f32, w: f32, h: f32, hv: bool, dur: f32) -> f32 { anim(wkey(1, x, y, w, h), hv as u8 as f32, dur, EASE) }
+/// `anim` for a colour: the four channels glide together (keys `key..key+4`).
+pub fn anim_color(key: u64, target: Color, dur: f32, curve: [f32; 4]) -> Color {
+    Color::new(anim(key, target.r, dur, curve), anim(key + 1, target.g, dur, curve), anim(key + 2, target.b, dur, curve), anim(key + 3, target.a, dur, curve))
+}
+fn lerpc(a: Color, b: Color, t: f32) -> Color { Color::new(a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t, a.a + (b.a - a.a) * t) }
+fn lerpf(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
 /// GRAY = quiet ghost button; WHITE = the purple primary (web .start-btn); any other colour = primary in that colour.
 pub fn button(label: &str, x: f32, y: f32, w: f32, h: f32, c: Color) -> bool {
     let hv = hot(x, y, w, h);
+    let t = hover_t(x, y, w, h, hv, if c == GRAY { 0.18 } else { 0.2 });
     if c == GRAY {
-        rrect_lines(x, y, w, h, 7., 1.5, col(if hv { DIM } else { BORDER }, 1.));
+        rrect_lines(x, y, w, h, 7., 1.5, lerpc(col(BORDER, 1.), col(DIM, 1.), t));
         let s = label.to_uppercase();
         let sz = fit(Face::Mono, &s, (h * 0.42).min(24.), 0.08, w - 16.);
-        spaced_c(Face::Mono, &s, x + w / 2., y + h / 2. + sz * 0.33, sz, 0.08, col(if hv { TEXT } else { DIM }, 1.));
+        spaced_c(Face::Mono, &s, x + w / 2., y + h / 2. + sz * 0.33, sz, 0.08, lerpc(col(DIM, 1.), col(TEXT, 1.), t));
     } else {
         let (a, b, accent) = if c == WHITE { (col(0xff3355, 1.), col(PURPLE, 1.), col(PURPLE, 1.)) } else { (c, c, c) };
-        let al = if hv { 0.2 } else { 0.133 };
+        let al = lerpf(0.133, 0.2, t);
         rrect_grad(x, y, w, h, 9., Color::new(a.r, a.g, a.b, al), Color::new(b.r, b.g, b.b, al));
-        if hv { shadow(x, y, w, h, Color::new(accent.r, accent.g, accent.b, 0.27), 20., 0.); }
-        rrect_lines(x, y, w, h, 9., 1.5, Color::new(accent.r, accent.g, accent.b, if hv { 1. } else { 0.47 }));
+        if t > 0.01 { shadow(x, y, w, h, Color::new(accent.r, accent.g, accent.b, 0.27 * t), 20., 0.); }
+        rrect_lines(x, y, w, h, 9., 1.5, Color::new(accent.r, accent.g, accent.b, lerpf(0.47, 1., t)));
         let s = label.to_uppercase();
         let sz = fit(Face::Bold, &s, (h * 0.34).min(20.), 0.14, w - 20.);
         spaced_c(Face::Bold, &s, x + w / 2., y + h / 2. + sz * 0.36, sz, 0.14, accent);
@@ -327,14 +385,48 @@ pub fn button(label: &str, x: f32, y: f32, w: f32, h: f32, c: Color) -> bool {
     clicked(x, y, w, h)
 }
 
+/// Ghost button that turns red when `danger` is set (the web's .confirm-danger on New Game's second tap).
+pub fn button_danger(label: &str, x: f32, y: f32, w: f32, h: f32, danger: bool) -> bool {
+    let hv = hot(x, y, w, h);
+    let (t, d) = (hover_t(x, y, w, h, hv, 0.18), anim(wkey(4, x, y, w, h), danger as u8 as f32, 0.15, EASE));
+    let red = col(0xff3355, 1.);
+    if d > 0.01 { rrect(x, y, w, h, 7., col(0xff3355, 0x18 as f32 / 255. * d)); }
+    rrect_lines(x, y, w, h, 7., 1.5, lerpc(lerpc(col(BORDER, 1.), col(DIM, 1.), t), red, d));
+    let s = label.to_uppercase();
+    let sz = fit(Face::Mono, &s, (h * 0.42).min(24.), 0.08, w - 16.);
+    spaced_c(Face::Mono, &s, x + w / 2., y + h / 2. + sz * 0.33, sz, 0.08, lerpc(lerpc(col(DIM, 1.), col(TEXT, 1.), t), red, d));
+    clicked(x, y, w, h)
+}
+
+/// A web `start-btn` colour variant: a 135 degree gradient from a faint accent to a dark tint (and its hover state).
+pub struct Grad { pub accent: u32, pub rest: Color, pub hover: Color, pub end: Color, pub hover_end: Color }
+fn grad(accent: u32, rest: Color, hover: Color, end: Color) -> Grad { Grad { accent, rest, hover, end, hover_end: end } }
+pub fn grad_green() -> Grad { grad(0x1fd97a, col(0x1fd97a, 0x11 as f32 / 255.), col(0x1fd97a, 0x22 as f32 / 255.), col(0x0a3322, 1.)) } // .sandbox-btn, .ol-join-start
+pub fn grad_yellow() -> Grad { grad(0xffcc00, col(0xffcc00, 0x11 as f32 / 255.), col(0xffcc00, 0x22 as f32 / 255.), col(0x2a1a00, 1.)) } // .timed-btn, .ol-random-start
+pub fn grad_blue() -> Grad { grad(0x2a7fff, col(0x1a1a40, 1.), col(0x2a7fff, 0x1a as f32 / 255.), col(0x0f0f2a, 1.)) } // .online-btn
+pub fn grad_purple() -> Grad { Grad { accent: PURPLE, rest: col(0xff3355, 0.133), hover: col(0xff3355, 0.2), end: col(0xcc44ff, 0.133), hover_end: col(0xcc44ff, 0.2) } } // plain .start-btn
+/// Button drawn with one of the gradient variants above.
+pub fn button_grad(label: &str, x: f32, y: f32, w: f32, h: f32, g: &Grad) -> bool {
+    let t = hover_t(x, y, w, h, hot(x, y, w, h), 0.2);
+    rrect_grad(x, y, w, h, 9., lerpc(g.rest, g.hover, t), lerpc(g.end, g.hover_end, t));
+    if t > 0.01 { shadow(x, y, w, h, col(g.accent, 0.2 * t), 18., 0.); }
+    rrect_lines(x, y, w, h, 9., 1.5, col(g.accent, lerpf(0.333, 1., t)));
+    let s = label.to_uppercase();
+    let sz = fit(Face::Bold, &s, (h * 0.34).min(20.), 0.14, w - 20.);
+    spaced_c(Face::Bold, &s, x + w / 2., y + h / 2. + sz * 0.36, sz, 0.14, col(g.accent, 1.));
+    clicked(x, y, w, h)
+}
+
 /// Option chip (web .pill): grid size, player count, timed length.
 pub fn pill(label: &str, x: f32, y: f32, w: f32, h: f32, active: bool) -> bool {
-    let hv = hot(x, y, w, h);
-    if active { rrect(x, y, w, h, 7., col(0x9933ff, 0.133)); shadow(x, y, w, h, col(PURPLE, 0.27), 10., 0.); }
-    else if hv { rrect(x, y, w, h, 7., col(0x9933ff, 0.05)); }
-    rrect_lines(x, y, w, h, 7., 1.5, if active { col(PURPLE, 1.) } else if hv { col(0x9933ff, 0.4) } else { col(BORDER, 1.) });
+    let t = hover_t(x, y, w, h, hot(x, y, w, h), 0.15);
+    let ta = anim(wkey(2, x, y, w, h), active as u8 as f32, 0.15, EASE); // the web's `transition: all` also glides between active and idle
+    let bg = ta * 0.133 + (1. - ta) * t * 0.05;
+    if bg > 0.002 { rrect(x, y, w, h, 7., col(0x9933ff, bg)); }
+    if ta > 0.01 { shadow(x, y, w, h, col(PURPLE, 0.27 * ta), 10., 0.); }
+    rrect_lines(x, y, w, h, 7., 1.5, lerpc(lerpc(col(BORDER, 1.), col(0x9933ff, 0.4), t), col(PURPLE, 1.), ta));
     let sz = fit(Face::Mono, label, (h * 0.5).min(24.), 0., w - 8.);
-    let tc = if active { col(PURPLE, 1.) } else if hv { col(TEXT, 1.) } else { col(DIM, 1.) };
+    let tc = lerpc(lerpc(col(DIM, 1.), col(TEXT, 1.), t), col(PURPLE, 1.), ta);
     text_c(label, x + w / 2., y + h / 2. + sz * 0.3, sz, tc);
     clicked(x, y, w, h)
 }
@@ -342,9 +434,10 @@ pub fn pill(label: &str, x: f32, y: f32, w: f32, h: f32, active: bool) -> bool {
 /// 40x22 switch; returns true when clicked (the caller flips its own flag).
 pub fn toggle(x: f32, y: f32, on: bool) -> bool {
     let (w, h) = (40., 22.);
-    rrect(x, y, w, h, 11., if on { col(PURPLE, 0.3) } else { Color::new(1., 1., 1., 0.1) });
-    rrect_lines(x, y, w, h, 11., 1.5, if on { col(PURPLE, 0.53) } else { col(BORDER, 1.) });
-    draw_circle(x + 10. + if on { 18. } else { 0. }, y + h / 2., 7., if on { col(PURPLE, 1.) } else { col(DIM, 1.) });
+    let t = anim(wkey(3, x, y, w, h), on as u8 as f32, 0.2, EASE); // .s-toggle: knob and colours glide over 0.2 s
+    rrect(x, y, w, h, 11., lerpc(Color::new(1., 1., 1., 0.1), col(PURPLE, 0.3), t));
+    rrect_lines(x, y, w, h, 11., 1.5, lerpc(col(BORDER, 1.), col(PURPLE, 0.53), t));
+    draw_circle(x + 10. + 18. * t, y + h / 2., 7., lerpc(col(DIM, 1.), col(PURPLE, 1.), t));
     clicked(x, y, w, h)
 }
 
@@ -455,7 +548,6 @@ pub fn arrow_btn(x: f32, y: f32, s: f32, left: bool) -> bool {
     clicked(x, y, s, s)
 }
 
-fn mixc(a: u32, b: u32, t: f32) -> Color { let (a, b) = (col(a, 1.), col(b, 1.)); Color::new(a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t, 1.) }
 
 /// Quiet bordered button with an icon (kind as in `mode_icon`) and an optional label: Roster, settings gear.
 pub fn ghost_icon(kind: u8, label: &str, x: f32, y: f32, w: f32, h: f32) -> bool {
@@ -475,24 +567,32 @@ pub fn ghost_icon(kind: u8, label: &str, x: f32, y: f32, w: f32, h: f32) -> bool
 /// The web's merged start row: [timed | START GAME | sandbox] in one bordered pill. Pass `None` to hide a side segment.
 /// Returns (timed clicked, start clicked, sandbox clicked).
 pub fn start_row(x: f32, y: f32, w: f32, h: f32, timed: Option<&str>, ok: bool, sandbox: bool) -> (bool, bool, bool) {
-    let (tw, sw) = (if timed.is_some() { 100. } else { 0. }, if sandbox { 110. } else { 0. });
-    let mid = w - tw - sw;
-    let seg = |label: &str, sx: f32, sw: f32, accent: u32, k: f32, round_l: bool, round_r: bool, dim: bool| -> bool {
-        let hv = hot(sx, y, sw, h) && !dim;
-        let bg = mixc(CARD, accent, if hv { k + 0.08 } else { k });
-        rrect(sx, y, sw, h, 9., bg);
-        if !round_l { draw_rectangle(sx, y, sw / 2., h, bg); }
-        if !round_r { draw_rectangle(sx + sw / 2., y, sw / 2., h, bg); }
-        let s = label.to_uppercase();
-        let sz = fit(Face::Bold, &s, 14., 0.14, sw - 12.);
-        spaced_c(Face::Bold, &s, sx + sw / 2., y + h / 2. + sz * 0.36, sz, 0.14, col(accent, if dim { 0.3 } else { 1. }));
-        clicked(sx, y, sw, h)
+    // web: each side button is 36 % of the row (25 % when both are open) and springs open over 0.32 s while fading in over 0.22 s
+    let both = timed.is_some() && sandbox;
+    let frac = |on: bool| if !on { 0. } else if both { 0.25 } else { 0.36 };
+    let (tw, sw) = (anim(9001, frac(timed.is_some()) * w, 0.32, OVERSHOOT).max(0.), anim(9002, frac(sandbox) * w, 0.32, OVERSHOOT).max(0.));
+    let (ta, sa) = (anim(9003, timed.is_some() as u8 as f32, 0.22, EASE), anim(9004, sandbox as u8 as f32, 0.22, EASE));
+    if let Some(t) = timed { LAST_TIMED.with(|l| *l.borrow_mut() = t.to_string()); }
+    let mid = (w - tw - sw).max(40.);
+    let seg = |label: &str, sx: f32, sw_: f32, g: Grad, round_l: bool, round_r: bool, dim: bool, op: f32| -> bool {
+        if sw_ < 1. || op < 0.01 { return false; }
+        let t = hover_t(sx, y, sw_, h, hot(sx, y, sw_, h) && !dim, 0.2);
+        let fade = |c: Color| Color::new(c.r, c.g, c.b, c.a * op);
+        rrect_grad_sel(sx, y, sw_, h, 9., [round_r, round_r, round_l, round_l], fade(lerpc(g.rest, g.hover, t)), fade(lerpc(g.end, g.hover_end, t)));
+        if sw_ > 30. {
+            let s = label.to_uppercase();
+            let sz = fit(Face::Bold, &s, 14., 0.14, sw_ - 12.);
+            spaced_c(Face::Bold, &s, sx + sw_ / 2., y + h / 2. + sz * 0.36, sz, 0.14, col(g.accent, (if dim { 0.3 } else { 1. }) * op));
+        }
+        clicked(sx, y, sw_, h)
     };
-    let a = timed.map_or(false, |t| seg(t, x, tw, 0xffcc00, 0.1, true, false, false));
-    let b = seg("Start Game", x + tw, mid, PURPLE, 0.14, timed.is_none(), !sandbox, !ok);
-    let c = sandbox && seg("Sandbox", x + tw + mid, sw, 0x1fd97a, 0.1, false, true, false);
+    let tl = timed.map(|t| t.to_string()).unwrap_or_else(|| LAST_TIMED.with(|l| l.borrow().clone()));
+    let a = seg(&tl, x, tw, grad_yellow(), true, false, false, ta) && timed.is_some();
+    let b = seg("Start Game", x + tw, mid, grad_purple(), tw < 1., sw < 1., !ok, 1.);
+    let c = seg("Sandbox", x + tw + mid, sw, grad_green(), false, true, false, sa) && sandbox;
     rrect_lines(x, y, w, h, 9., 1.5, col(PURPLE, if ok { 0.47 } else { 0.25 }));
-    for sx in [x + tw, x + tw + mid] { if (sx > x && tw > 0. && sx == x + tw) || (sandbox && sx == x + tw + mid) { draw_line(sx, y + 1., sx, y + h - 1., 1., col(PURPLE, 0.35)); } }
+    if tw > 1. { draw_line(x + tw, y + 1., x + tw, y + h - 1., 1., col(PURPLE, 0.35 * ta)); }
+    if sw > 1. { draw_line(x + tw + mid, y + 1., x + tw + mid, y + h - 1., 1., col(PURPLE, 0.35 * sa)); }
     (a, b && ok, c)
 }
 
@@ -521,6 +621,29 @@ mod soft_light_tests {
         assert!(erf(0.).abs() < 1e-6);
         assert!((erf(1.) - 0.842_700_8).abs() < 2e-4 && (erf(-1.) + 0.842_700_8).abs() < 2e-4);
         assert!((erf(3.) - 1.).abs() < 1e-3);
+    }
+
+    #[test]
+    fn gradients_blend_like_css_premultiplied() {
+        let (red, purple) = (col(0xff3355, 0.133), col(0xcc44ff, 0.133));
+        let m = grad_at(red, purple, 0.5); // equal alphas: a plain blend
+        assert!((m.a - 0.133).abs() < 1e-6 && (m.r - (red.r + purple.r) / 2.).abs() < 1e-6);
+        let (faint, dark) = (col(0x1fd97a, 0.067), col(0x0a3322, 1.));
+        let mid = grad_at(faint, dark, 0.5);
+        assert!((mid.a - 0.5335).abs() < 1e-3 && (mid.g - dark.g).abs() < 0.1, "stays close to the dark tint, not halfway to the accent");
+        let end = grad_at(faint, dark, 1.);
+        assert!((end.r - dark.r).abs() < 1e-6 && (end.a - 1.).abs() < 1e-6);
+        assert_eq!(grad_at(col(0x123456, 0.), col(0x123456, 0.), 0.5).a, 0.);
+    }
+
+    #[test]
+    fn css_curves_start_at_zero_end_at_one_and_overshoot_when_asked() {
+        for c in [EASE, EASE_OUT, OVERSHOOT, SMOOTH_OUT, FAST_IN] { assert!(bezier(c, 0.).abs() < 1e-3 && (bezier(c, 1.) - 1.).abs() < 1e-3); }
+        assert!((bezier([0., 0., 1., 1.], 0.37) - 0.37).abs() < 1e-3, "linear");
+        assert!((bezier(EASE, 0.5) - 0.8024).abs() < 0.01, "CSS ease is 0.80 at the halfway mark");
+        assert!((0..100).any(|i| bezier(OVERSHOOT, i as f32 / 100.) > 1.05), "the spring goes past 1");
+        assert!((0..100).all(|i| bezier(EASE, i as f32 / 100.) <= 1.0001), "ease never overshoots");
+        assert!(bezier(FAST_IN, 0.5) < 0.5 && bezier(SMOOTH_OUT, 0.5) > 0.5);
     }
 
     #[test]

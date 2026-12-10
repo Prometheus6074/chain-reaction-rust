@@ -11,7 +11,7 @@ const FOOT: f32 = 34.;
 const ORBS: [&[(f32, f32)]; 4] = [&[], &[(0., 0.)], &[(-22., -13.), (22., 13.)], &[(-18., -23.), (22., -4.), (-7., 26.)]];
 
 #[derive(Default)]
-pub struct Roster { pub open: bool, scroll: f32, demo: Option<Open>, snap: Option<Texture2D> } // snap: the blurred page behind the modal
+pub struct Roster { pub open: bool, scroll: f32, demo: Option<Open>, snap: Option<Texture2D>, snap_t: f64, was_open: bool, t0: f64 } // snap: the blurred page behind the modal
 struct Open { ci: usize, di: usize, t_act: Option<f64> }
 
 fn wrap(text: &str, size: u16, maxw: f32) -> Vec<String> {
@@ -39,6 +39,8 @@ impl Roster {
     /// Layout follows the web page: hero, "how it works" strip, 4-column (2 when narrow) character grid, legend footer.
     pub fn frame(&mut self, now: f64, w: f32, h: f32) {
         if is_key_pressed(KeyCode::Escape) { if self.demo.is_some() { self.demo = None; } else { self.open = false; return; } }
+        if self.open && !self.was_open { self.t0 = now; } // the cards fade up each time the page opens
+        self.was_open = self.open;
         let free = self.demo.is_none();
         let fresh = |s: &Self| free && s.demo.is_some(); // the modal opened by this very click
         let (bg, line, dim) = (col(0x0a0a0c, 1.), Color::new(1., 1., 1., 0.07), Color::new(1., 1., 1., 0.25));
@@ -77,7 +79,8 @@ impl Roster {
         let gy = sy + strip_h + 20.;
         draw_rectangle(0., gy - 20., w, content_h, col(0x121214, 1.));
         let mut opened = None;
-        let mut ry = gy;
+        let up = crate::ui::bezier(crate::ui::EASE, ((now - self.t0) / 0.4).clamp(0., 1.) as f32); // .char-card: fadeUp 400ms
+        let mut ry = gy + 16. * (1. - up);
         for r in 0..nrows {
             for k in 0..ncol {
                 let ci = r * ncol + k;
@@ -107,6 +110,7 @@ impl Roster {
             }
             ry += row_h[r];
         }
+        if up < 1. { draw_rectangle(0., gy - 20., w, content_h + 16., col(0x121214, 1. - up)); } // the cards fade in with their slide
         if let Some((ci, di)) = opened { self.demo = Some(Open { ci, di, t_act: None }); self.snap = None; }
 
         // fixed top bar and footer
@@ -136,9 +140,10 @@ impl Roster {
         let o = self.demo.as_ref().unwrap();
         let (c, d): (_, &Demo) = (&ROSTER[o.ci], &DEMOS[o.di]);
         let ability = c.abilities.iter().find(|a| a.id == d.id).unwrap();
-        if self.snap.is_none() { self.snap = Some(crate::ui::capture_blur(10.)); } // web: backdrop-filter blur(10px)
-        if let Some(t) = &self.snap { draw_texture_ex(t, 0., 0., WHITE, DrawTextureParams { dest_size: Some(vec2(w, h)), ..Default::default() }); }
-        draw_rectangle(0., 0., w, h, Color::new(0., 0., 0., 0.7));
+        if self.snap.is_none() { self.snap = Some(crate::ui::capture_blur(10.)); self.snap_t = now; } // web: backdrop-filter blur(10px)
+        let fade = ((now - self.snap_t) / 0.2).clamp(0., 1.) as f32; // .demo-overlay: opacity 200ms
+        if let Some(t) = &self.snap { draw_texture_ex(t, 0., 0., Color::new(1., 1., 1., fade), DrawTextureParams { dest_size: Some(vec2(w, h)), ..Default::default() }); }
+        draw_rectangle(0., 0., w, h, Color::new(0., 0., 0., 0.7 * fade));
         let (bw, bh) = (460f32.min(w - 20.), 640f32.min(h - 20.));
         let (bx, by) = (w / 2. - bw / 2., h / 2. - bh / 2.);
         card(bx, by, bw, bh);
@@ -172,6 +177,7 @@ impl Roster {
                     's' => { bg = mix(0x0d0d14, 0xffcc00, 0.11); ring = Some(col(0xffcc00, 0.85)); }
                     _ => {}
                 }
+                let bg = crate::ui::anim_color(0xC000 + (r * 5 + k) as u64 * 4, bg, 0.3, crate::ui::EASE); // .demo-cell: background 300ms
                 rrect(x, y, cs, cs, 5., bg);
                 rrect_lines(x, y, cs, cs, 5., 1.5, ring.unwrap_or(col(0x1e1e3a, 1.)));
                 if flag == 'n' || flag == 'e' { draw_circle(x + cs - 9., y + 9., 3.5, col(if flag == 'n' { 0x1fd97a } else { 0xff8844 }, 1.)); }
