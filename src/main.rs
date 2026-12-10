@@ -189,13 +189,15 @@ enum Phase {
     Elim { p: usize, t0: f64 }, // timed-out player's orbs flash and implode
 }
 const ELIM: f64 = 0.6;
+const AI_THINK: f64 = 0.9; // seconds an AI ability is announced before it fires
 
 struct Play {
     g: Game,
     players: Vec<usize>, // slot index per player (colour)
     ai: Vec<u8>,         // 0 human, 2 AI, 3 hard
     phase: Phase,
-    job: Option<Receiver<Option<(usize, usize)>>>,
+    job: Option<Receiver<Option<ai::Action>>>,
+    ai_pending: Option<(ai::Action, f64)>, // an AI ability announced on screen, fired at the given time
     ai_ready_at: f64,
     clocks: Vec<f64>, // seconds left per player; empty = untimed
     won_sfx: bool,
@@ -658,7 +660,7 @@ impl Play {
             g,
             players: s.order.clone(),
             ai: s.order.iter().map(|&i| s.modes[i]).map(|m| if m >= 2 { m } else { 0 }).collect(),
-            phase: Phase::Idle, job: None, ai_ready_at: 0., won_sfx: false,
+            phase: Phase::Idle, job: None, ai_ready_at: 0., ai_pending: None, won_sfx: false,
             online: None, inbox: VecDeque::new(), discs: VecDeque::new(), remote_final: None, mine: false,
             last_move: None, pending_ability: None, cmds: vec![], seq: 0, deadline: 0., notice: String::new(),
             elim_push: false, chat: vec![], chat_open: false, chat_unread: 0, chat_input: String::new(), chat_focus: "", chat_scroll: 0., chat_fs: 11.,
@@ -685,7 +687,7 @@ impl Play {
         let chat = names.iter().map(|nm| (String::new(), 0xffffff, format!("{nm} joined the game."), true)).collect();
         Play {
             g, players: (0..n).map(|i| colors.get(i).copied().unwrap_or(i)).collect(), ai: vec![0; n],
-            phase: Phase::Idle, job: None, ai_ready_at: 0., clocks, won_sfx: false,
+            phase: Phase::Idle, job: None, ai_ready_at: 0., ai_pending: None, clocks, won_sfx: false,
             online: Some(OnlineCtx { me, uid: uid.to_string(), host, names }),
             inbox: VecDeque::new(), discs: VecDeque::new(), remote_final: None, mine: false,
             last_move: None, pending_ability: None, cmds: vec![], seq: room["state"]["moveSeq"].as_i64().unwrap_or(1),
@@ -959,10 +961,10 @@ impl Play {
         true
     }
 
-    fn run_ability(&mut self, a: Ability, t: Target, now: f64, sfx: &mut Sfx) {
+    fn run_ability(&mut self, a: Ability, t: Target, now: f64, sfx: &mut Sfx) -> bool {
         let before = self.g.grid.clone();
         let cur = self.g.current;
-        let Ok(flow) = self.g.activate(a, t) else { return };
+        let Ok(flow) = self.g.activate(a, t) else { return false };
         sfx.ability(a);
         let c = COLORS[self.players[cur]];
         if !self.add_fx(a, t, c, cur, &before, now) {
@@ -982,6 +984,7 @@ impl Play {
             Flow::Finish => { self.after = After::Ability; self.start_wave(now, sfx); } // no waves pending: goes straight to finishing
             Flow::KeepTurn => { self.deadline = now + TURN_SECS; self.mine = false; if self.online.is_some() { self.push_state(None); } }
         }
+        true
     }
 
     fn target_click(&mut self, r: usize, c: usize, now: f64, sfx: &mut Sfx) {
@@ -998,7 +1001,7 @@ impl Play {
         self.run_ability(a, Target { cell: Some((r, c)), second: first, player: None }, now, sfx);
     }
 
-    fn play_move(&mut self, r: usize, c: usize, now: f64, sfx: &mut Sfx) {
+    fn play_move(&mut self, r: usize, c: usize, now: f64, sfx: &mut Sfx) -> bool {
         let before_orbs = self.g.orbs[self.g.current];
         if self.g.place(r, c) {
             self.orbs_before = before_orbs;
@@ -1006,7 +1009,23 @@ impl Play {
             self.last_move = Some((r, c));
             if self.g.at(r, c).count < self.g.crit(r, c) { sfx.place(); }
             self.start_wave(now, sfx);
-        }
+            true
+        } else { false }
+    }
+
+    /// Carries out the AI's choice through the same paths a human click uses (animations, sounds, meter, turn flow).
+    /// An illegal or missing action falls back to a plain orb, then to skipping the turn, so the AI can never get stuck.
+    fn ai_act(&mut self, act: Option<ai::Action>, now: f64, sfx: &mut Sfx) {
+        let done = match &act {
+            Some(ai::Action::Place(r, c)) => self.play_move(*r, *c, now, sfx),
+            Some(ai::Action::Ability(a, t)) => self.run_ability(*a, *t, now, sfx),
+            None => false,
+        };
+        if done { return; }
+        let cur = self.g.current;
+        let fallback = if act.is_some() { ai::pick_move(&self.g, cur, false) } else { None };
+        if let Some((r, c)) = fallback { if self.play_move(r, c, now, sfx) { return; } }
+        if !self.g.over { self.g.end_turn(); self.ai_ready_at = now; self.deadline = now + TURN_SECS; } // nothing playable (all frozen): skip
     }
 
     fn update(&mut self, now: f64, dt: f64, board: Rect, sfx: &mut Sfx) {
@@ -1073,7 +1092,7 @@ impl Play {
                 self.clocks[cur] = 0.;
                 // online: only the player whose clock ran out removes themselves, then pushes the result
                 if self.online.as_ref().map_or(true, |o| o.me == cur) {
-                    self.job = None; self.elim_push = self.online.is_some();
+                    self.job = None; self.ai_pending = None; self.elim_push = self.online.is_some();
                     self.phase = Phase::Elim { p: cur, t0: now }; return;
                 }
             }
@@ -1092,17 +1111,26 @@ impl Play {
             Phase::Idle if !self.g.over => {
                 let cur = self.g.current;
                 if self.ai[cur] != 0 {
-                    if self.job.is_none() && now >= self.ai_ready_at {
+                    if self.ai_pending.as_ref().map_or(false, |p| now >= p.1) {
+                        let act = self.ai_pending.take().map(|p| p.0);
+                        self.ai_act(act, now, sfx);
+                    } else if self.ai_pending.is_none() && self.job.is_none() && now >= self.ai_ready_at {
                         let (tx, rx) = channel();
                         let (g, hard) = (self.g.clone(), self.ai[cur] == 3);
-                        std::thread::spawn(move || { let _ = tx.send(ai::pick_move(&g, cur, hard)); });
+                        std::thread::spawn(move || { let _ = tx.send(ai::pick_action(&g, cur, hard)); });
                         self.job = Some(rx);
                     }
                     if let Some(rx) = &self.job {
                         if let Ok(m) = rx.try_recv() {
                             self.job = None;
-                            if let Some((r, c)) = m { self.play_move(r, c, now, sfx); }
-                            else if !self.g.over { self.g.end_turn(); self.ai_ready_at = now; self.deadline = now + TURN_SECS; } // nothing playable (all frozen): skip
+                            match m {
+                                Some(ai::Action::Ability(a, t)) => { // announce it, think for a moment, then fire
+                                    let who = self.g.nr.as_ref().map_or("", |n| CHARS[n.chars[cur] % 8].0);
+                                    self.toast = (format!("{who} uses {}", a.name()), now + AI_THINK + 1.2);
+                                    self.ai_pending = Some((ai::Action::Ability(a, t), now + AI_THINK));
+                                }
+                                m => self.ai_act(m, now, sfx),
+                            }
                         }
                     }
                 } else if self.my_turn() && is_mouse_button_pressed(MouseButton::Left) && !self.block.map_or(false, |b| b.contains(mouse_position().into())) {
@@ -1120,7 +1148,7 @@ impl Play {
     }
 
     fn undo(&mut self) {
-        if !matches!(self.phase, Phase::Idle) || self.job.is_some() { return; }
+        if !matches!(self.phase, Phase::Idle) || self.job.is_some() || self.ai_pending.is_some() { return; }
         self.targeting = None;
         self.g.undo();
         while self.ai[self.g.current] != 0 && self.g.undo() {} // land on a human turn
@@ -1674,7 +1702,7 @@ async fn main() {
                     spaced_c(Face::Mono, &scramble(&name.to_uppercase(), lp, now), bx, by + 46., 11., 0.16, lc);
                     if hv && is_mouse_button_pressed(MouseButton::Left) {
                         let prev = m;
-                        setup.modes[i] = (m + 1) % if setup.nuclear { 2 } else { 4 }; // Nuclear Reaction: no AI
+                        setup.modes[i] = (m + 1) % 4; // off, human, AI, hard AI (also in Nuclear Reaction)
                         if prev == 0 { setup.order.push(i) }
                         else if setup.modes[i] == 0 { setup.order.retain(|&x| x != i) }
                     }
@@ -1715,10 +1743,7 @@ async fn main() {
                         match k {
                             0 => setup.timed = if on { 0 } else { 60 },
                             1 => { setup.custom = !on; setup.grid_t = now; if !on { setup.rows = 8; setup.cols = 8; } } // turning it off keeps the size, like the web
-                            _ => {
-                                setup.nuclear = !on; setup.nr_t = now;
-                                if !on { for i in 0..8 { if setup.modes[i] >= 2 { setup.modes[i] = 0; setup.order.retain(|&x| x != i); } } }
-                            }
+                            _ => { setup.nuclear = !on; setup.nr_t = now; }
                         }
                     }
                 }
@@ -1732,7 +1757,7 @@ async fn main() {
                 if sb {
                     // Sandbox: all meters full, per-card colour cycling; defaults to Red + Blue when fewer than 2 are picked
                     if !ok { setup.modes = [0; 8]; setup.modes[0] = 1; setup.modes[1] = 1; setup.order = vec![0, 1]; }
-                    let mut pl = Play::new(&setup); pl.sandbox = true;
+                    let mut pl = Play::new(&setup); pl.sandbox = true; pl.ai.fill(0); // sandbox is human-only
                     next = Some(Screen::Game(Box::new(pl)));
                 }
 
@@ -2679,6 +2704,99 @@ mod tests {
     fn nuke_play(order: Vec<usize>) -> Play {
         let setup = Setup { modes: [1; 8], order, rows: 6, cols: 6, custom: false, timed: 0, nuclear: true, nr_t: -10., grid_t: -10. };
         Play::new(&setup)
+    }
+
+    #[test]
+    fn nuclear_keeps_ai_slots() {
+        let setup = Setup { modes: [2, 3, 0, 0, 0, 0, 0, 0], order: vec![0, 1], rows: 6, cols: 6, custom: false, timed: 0, nuclear: true, nr_t: -10., grid_t: -10. };
+        let p = Play::new(&setup);
+        assert!(p.g.nr.is_some());
+        assert_eq!(p.ai, vec![2, 3]);
+    }
+
+    fn charged_nuke_play() -> Play {
+        let mut p = nuke_play(vec![0, 1]); // Warhead vs Tsunami
+        p.g.grid[0] = game::Cell { owner: 0, count: 1 };
+        p.g.grid[6 * 3 + 2] = game::Cell { owner: 1, count: 2 };
+        p.g.recount_orbs_for_test();
+        p.g.has_moved = vec![true, true];
+        p.ai = vec![2, 2];
+        p
+    }
+
+    #[test]
+    fn ai_ability_action_takes_the_human_path() {
+        let (mut sfx, mut now) = (Sfx::new(None, 0.), 0.);
+        let mut p = charged_nuke_play();
+        p.g.nr.as_mut().unwrap().meter[0] = METER_MAX;
+        p.ai_act(Some(ai::Action::Ability(nr::Ability::CarpetBomb, Target { cell: Some((3, 0)), ..Default::default() })), now, &mut sfx);
+        assert!(!p.fx.is_empty(), "same animation as a human click");
+        settle(&mut p, &mut now, &mut sfx);
+        assert_eq!(p.g.at(3, 2).count, 1, "enemy lost an orb");
+        assert_eq!(p.g.current, 1);
+        assert_eq!(p.g.nr.as_ref().unwrap().meter[0], 0);
+    }
+
+    #[test]
+    fn ai_illegal_action_falls_back_to_an_orb() {
+        let (mut sfx, mut now) = (Sfx::new(None, 0.), 0.);
+        let mut p = charged_nuke_play(); // meter is empty, so the ability is illegal
+        p.ai_act(Some(ai::Action::Ability(nr::Ability::CarpetBomb, Target { cell: Some((3, 0)), ..Default::default() })), now, &mut sfx);
+        settle(&mut p, &mut now, &mut sfx);
+        assert_eq!(p.g.current, 1, "the turn still moved on");
+        assert!(p.g.orbs[0] > 1, "with a normal orb");
+    }
+
+    #[test]
+    fn ai_vs_ai_nuclear_game_finishes() {
+        let (mut sfx, mut now) = (Sfx::new(None, 0.), 0.);
+        let mut p = nuke_play(vec![0, 1]);
+        p.ai = vec![2, 3];
+        for _ in 0..20000 {
+            if p.g.over && matches!(p.phase, Phase::Idle) { break; }
+            now += 0.05;
+            p.update(now, 0.05, Rect::new(0., 0., 100., 100.), &mut sfx);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(p.g.over, "AI vs AI should finish");
+    }
+
+    /// Runs the frame loop until `done` or a generous number of frames; the AI thinks on another thread, so it also sleeps a little.
+    fn run_until(p: &mut Play, now: &mut f64, sfx: &mut Sfx, done: impl Fn(&Play) -> bool) {
+        for _ in 0..20000 {
+            if done(p) { return; }
+            *now += 0.05;
+            p.update(*now, 0.05, Rect::new(0., 0., 100., 100.), sfx);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        panic!("the game never reached the expected state");
+    }
+
+    #[test]
+    fn undo_after_a_nuclear_ai_turn_restores_the_position() {
+        let (mut sfx, mut now) = (Sfx::new(None, 0.), 0.);
+        let mut p = nuke_play(vec![0, 1]);
+        p.ai = vec![0, 2]; // you vs Easy AI
+        p.g.nr.as_mut().unwrap().meter[1] = METER_MAX; // the AI will fire its ability when it can
+        let (grid, meters) = (p.g.grid.clone(), p.g.nr.as_ref().unwrap().meter.clone());
+        p.play_move(0, 0, now, &mut sfx);
+        run_until(&mut p, &mut now, &mut sfx, |p| p.g.current == 0 && matches!(p.phase, Phase::Idle) && p.job.is_none() && p.ai_pending.is_none() && p.g.history.len() >= 2);
+        p.undo();
+        assert_eq!(p.g.current, 0, "back on the human's turn");
+        assert_eq!(p.g.grid.iter().map(|c| (c.owner, c.count)).collect::<Vec<_>>(), grid.iter().map(|c| (c.owner, c.count)).collect::<Vec<_>>());
+        assert_eq!(p.g.nr.as_ref().unwrap().meter, meters, "meters come back too");
+    }
+
+    #[test]
+    fn nuclear_ai_games_finish_in_timed_mode_and_low_graphics() {
+        for (timed, low) in [(60, false), (0, true), (60, true)] {
+            let (mut sfx, mut now) = (Sfx::new(None, 0.), 0.);
+            let setup = Setup { modes: [2, 3, 0, 0, 0, 0, 0, 0], order: vec![0, 1], rows: 6, cols: 6, custom: false, timed, nuclear: true, nr_t: -10., grid_t: -10. };
+            let mut p = Play::new(&setup);
+            p.low = low;
+            run_until(&mut p, &mut now, &mut sfx, |p| p.g.over && matches!(p.phase, Phase::Idle));
+            assert!(p.g.over);
+        }
     }
 
     #[test]

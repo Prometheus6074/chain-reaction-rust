@@ -790,8 +790,7 @@ impl Game {
     }
 }
 
-// ---------- whole-turn drivers (tests only: the game runs these step by step so it can animate) ----------
-#[cfg(test)]
+// ---------- whole-turn drivers: tests and the AI's search use these; the game runs the same steps one by one so it can animate ----------
 impl Game {
     /// Run explosion waves until stable.
     pub fn run_waves(&mut self) -> u32 {
