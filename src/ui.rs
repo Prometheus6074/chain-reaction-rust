@@ -58,6 +58,33 @@ fn fit(face: Face, s: &str, mut size: f32, em: f32, maxw: f32) -> f32 {
     while size > 8. && spaced_width(face, s, size, em) > maxw { size -= 1.; }
     size
 }
+/// Intro loading bar: dim track, red-to-blue fill with a soft glow, percent label underneath.
+pub fn loading_bar(cx: f32, cy: f32, w: f32, p: f32) {
+    let (h, x, p) = (6., cx - w / 2., p.clamp(0., 1.));
+    rrect(x, cy - h / 2., w, h, h / 2., col(BORDER, 1.));
+    if p > 0. {
+        let fw = (w * p).max(h);
+        rrect_grad(x, cy - h / 2., fw, h, h / 2., col(0xff3355, 1.), col(0x2a7fff, 1.));
+        glow(x, cy - h / 2., fw, h, h / 2., col(PURPLE, 0.5), 8.);
+    }
+    spaced_c(Face::Mono, &format!("LOADING {}%", (p * 100.) as u32), cx, cy + 28., 12., 0.3, col(DIM, 1.));
+}
+
+// ---- warm-up: glyphs and textures that would otherwise be built on first use (a hitch the first time a screen opens) ----
+// (face, smallest size, largest size) covering the sizes the screens draw at; Black is only the logo, so letters and digits.
+const WARM: [(Face, u16, u16); 3] = [(Face::Mono, 8, 36), (Face::Bold, 8, 44), (Face::Black, 24, 64)];
+pub fn glyph_jobs() -> usize { WARM.iter().map(|&(_, a, b)| (b - a + 1) as usize).sum() }
+/// Rasterises one (face, size) job, `i` < glyph_jobs().
+pub fn warm_glyphs(mut i: usize) {
+    for (face, a, b) in WARM {
+        let n = (b - a + 1) as usize;
+        if i >= n { i -= n; continue; }
+        let chars: Vec<char> = if matches!(face, Face::Black) { (' '..='Z').filter(|c| !c.is_ascii_punctuation()).collect() } else { (' '..='~').chain("·×–—…→−".chars()).collect() };
+        with_font(face, |f| if let Some(f) = f { f.populate_font_cache(&chars, a + i as u16) });
+        return;
+    }
+}
+
 /// Screen title in Orbitron.
 pub fn title(s: &str, cx: f32, y: f32, size: f32) { spaced_c(Face::Bold, &s.to_uppercase(), cx, y, size, 0.12, col(TEXT, 1.)) }
 
@@ -248,10 +275,18 @@ fn disc_texture(ratio: f32) -> (Texture2D, f32) {
     (t, half)
 }
 thread_local! { static DISCS: std::cell::RefCell<std::collections::HashMap<i32, (Texture2D, f32)>> = std::cell::RefCell::new(std::collections::HashMap::new()); }
+fn disc_key(blur: f32, r: f32) -> i32 { ((blur / 2. / r) * 20.).round().max(1.) as i32 } // textures are shared per 0.05 of sigma / radius
+/// Builds the glows of the fixed (blur, radius) call sites up front.
+pub fn warm_discs() {
+    DISCS.with(|d| for (blur, r) in [(60., 28.), (30., 28.), (14., 28.), (4., 7.), (6., 7.), (12., 21.)] {
+        let k = disc_key(blur, r);
+        d.borrow_mut().entry(k).or_insert_with(|| disc_texture(k as f32 / 20.));
+    });
+}
 /// CSS `box-shadow: 0 0 blur spread colour` around a circle of radius r (the circle itself is not cleared).
 pub fn disc_glow(cx: f32, cy: f32, r: f32, c: Color, blur: f32, spread: f32) {
     let r = r + spread;
-    let key = ((blur / 2. / r) * 20.).round().max(1.) as i32; // textures are shared per 0.05 of sigma / radius
+    let key = disc_key(blur, r);
     DISCS.with(|d| {
         let mut d = d.borrow_mut();
         let (tex, half) = d.entry(key).or_insert_with(|| disc_texture(key as f32 / 20.));

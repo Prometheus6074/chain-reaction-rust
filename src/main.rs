@@ -66,6 +66,14 @@ fn conf() -> Conf {
 
 // ---- audio: looping tracks streamed from disk, 0.6 s crossfade like the web version ----
 const FADE: f64 = 0.6;
+type Track = rodio::decoder::LoopedDecoder<std::io::BufReader<std::fs::File>>;
+const TRACKS: [&str; 3] = ["menu", "singleplayer", "multiplayer"];
+fn open_track(track: &str) -> Result<Track, String> {
+    let f = std::fs::File::open(format!("audio/{track}.ogg")).map_err(|e| e.to_string())?;
+    rodio::Decoder::new_looped(std::io::BufReader::new(f)).map_err(|e| e.to_string())
+}
+// tracks opened during the intro's loading bar (the first play of each skips the 100-170 ms file open); a failed open is left for play() to report
+thread_local! { static OPENED: std::cell::RefCell<std::collections::HashMap<&'static str, Track>> = std::cell::RefCell::new(std::collections::HashMap::new()); }
 struct Music {
     _stream: Option<rodio::OutputStream>, handle: Option<rodio::OutputStreamHandle>,
     cur: Option<(&'static str, Option<rodio::Sink>, f64)>, // track, its sink (None if it failed to load), start time
@@ -83,8 +91,7 @@ impl Music {
         if let Some((_, Some(s), _)) = self.cur.take() { let from = s.volume(); self.old.push((s, from, now)); }
         let Some(h) = &self.handle else { self.cur = Some((track, None, now)); return };
         let path = format!("audio/{track}.ogg");
-        let src = std::fs::File::open(&path).map_err(|e| e.to_string())
-            .and_then(|f| rodio::Decoder::new_looped(std::io::BufReader::new(f)).map_err(|e| e.to_string()));
+        let src = match OPENED.with(|o| o.borrow_mut().remove(track)) { Some(d) => Ok(d), None => open_track(track) };
         let sink = match (src, rodio::Sink::try_new(h)) {
             (Ok(src), Ok(sink)) => { sink.set_volume(0.); sink.append(src); Some(sink) }
             (Err(e), _) => { eprintln!("{path}: {e}"); None }
@@ -104,7 +111,19 @@ impl Music {
 
 // ---- intro screen: drifting colour blobs, an orb burst and the title ----
 struct IntroOrb { x: f32, y: f32, vx: f32, vy: f32, r: f32, color: u32, born: f64, trail: Vec<(f32, f32)> }
-struct Intro { t0: f64, orbs: Vec<IntroOrb>, leaving: Option<f64> }
+struct Intro { t0: f64, orbs: Vec<IntroOrb>, leaving: Option<f64>, step: usize, shown: f32 } // step: load steps done; shown: the bar's eased progress
+const LOAD_FIXED: usize = 3 + TRACKS.len();
+fn load_total() -> usize { LOAD_FIXED + ui::glyph_jobs() }
+/// One unit of start-up work: builds something that would otherwise be made the first time a screen needs it.
+fn load_step(i: usize) {
+    match i {
+        0 => GLOW.with(|g| { g.borrow_mut().get_or_insert_with(glow_texture); }),
+        1 => icons::warm(),
+        2 => ui::warm_discs(),
+        3..=5 => { let t = TRACKS[i - 3]; if let Ok(d) = open_track(t) { OPENED.with(|o| o.borrow_mut().insert(t, d)); } }
+        n => ui::warm_glyphs(n - LOAD_FIXED),
+    }
+}
 impl Intro {
     fn new(now: f64, w: f32, h: f32) -> Self {
         let mut s = (now * 1e6) as u64 | 1;
@@ -114,7 +133,7 @@ impl Intro {
             let sp = 0.6 + rnd() * 1.4;
             IntroOrb { x: w / 2., y: h / 2., vx: ang.cos() * sp, vy: ang.sin() * sp, r: 7. + rnd() * 9., color: COLORS[i % 8], born: now + rnd() as f64 * 0.6, trail: vec![] }
         }).collect();
-        Intro { t0: now, orbs, leaving: None }
+        Intro { t0: now, orbs, leaving: None, step: 0, shown: 0. }
     }
     /// Draws one frame; returns true when it has faded out and the menu should take over.
     fn frame(&mut self, now: f64, dt: f64, w: f32, h: f32) -> bool {
@@ -134,8 +153,17 @@ impl Intro {
         let fade_in = (el / 0.8).min(1.);
         let size = (w * 0.07).clamp(28., 64.);
         ui::logo("CHAIN REACTION", w / 2., h / 2. + size * 0.35, size, fade_in, true);
-        if el > 1.0 { spaced_c(Face::Mono, "TAP TO START", w / 2., h / 2. + size * 0.35 + 52., 16., 0.3, col(DIM, 0.55 + 0.45 * (el * 2.).sin())); }
-        if self.leaving.is_none() && el > 0.3 && (is_mouse_button_pressed(MouseButton::Left) || get_last_key_pressed().is_some()) { self.leaving = Some(now); }
+        let total = load_total();
+        self.shown += (self.step as f32 / total as f32 - self.shown) * (dt as f32 * 10.).min(1.);
+        let ready = self.step >= total && self.shown > 0.99; // the bar has finished filling
+        let by = h / 2. + size * 0.35 + 46.;
+        if !ready { ui::loading_bar(w / 2., by, (w * 0.5).clamp(180., 360.), self.shown * fade_in); }
+        else if el > 1.0 { spaced_c(Face::Mono, "TAP TO START", w / 2., by + 6., 16., 0.3, col(DIM, 0.55 + 0.45 * (el * 2.).sin())); }
+        if self.step < total { // work for ~8 ms a frame (at least one step) so the bar keeps moving
+            let t = get_time();
+            loop { load_step(self.step); self.step += 1; if self.step >= total || get_time() - t > 0.008 { break; } }
+        }
+        if ready && self.leaving.is_none() && el > 0.3 && (is_mouse_button_pressed(MouseButton::Left) || get_last_key_pressed().is_some()) { self.leaving = Some(now); }
         if let Some(t) = self.leaving {
             let k = (((now - t) / 0.4) as f32).min(1.);
             draw_rectangle(0., 0., w, h, col(BG, k));
@@ -1381,17 +1409,19 @@ fn glow_alpha_map() -> Vec<f32> {
 
 thread_local! { static GLOW: std::cell::RefCell<Option<Texture2D>> = const { std::cell::RefCell::new(None) }; }
 
+fn glow_texture() -> Texture2D { // built once: a smooth radial sprite, tinted per orb
+    let mut bytes = Vec::with_capacity(GLOW_N * GLOW_N * 4);
+    for al in glow_alpha_map() { bytes.extend_from_slice(&[255, 255, 255, (al * 255.).round() as u8]); }
+    let t = Texture2D::from_rgba8(GLOW_N as u16, GLOW_N as u16, &bytes);
+    t.set_filter(FilterMode::Linear);
+    t
+}
+
 fn orb(x: f32, y: f32, r: f32, hex: u32, a: f32, st: &Settings) {
     if st.skin == 0 && !st.low_gfx {
         GLOW.with(|g| {
             let mut g = g.borrow_mut();
-            let tex = g.get_or_insert_with(|| { // built once: a smooth radial sprite, tinted per orb
-                let mut bytes = Vec::with_capacity(GLOW_N * GLOW_N * 4);
-                for al in glow_alpha_map() { bytes.extend_from_slice(&[255, 255, 255, (al * 255.).round() as u8]); }
-                let t = Texture2D::from_rgba8(GLOW_N as u16, GLOW_N as u16, &bytes);
-                t.set_filter(FilterMode::Linear);
-                t
-            });
+            let tex = g.get_or_insert_with(glow_texture);
             let side = r * 2. * GLOW_HALF * 2.;
             draw_texture_ex(tex, x - side / 2., y - side / 2., col(hex, a), DrawTextureParams { dest_size: Some(vec2(side, side)), ..Default::default() });
         });

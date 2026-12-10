@@ -164,6 +164,9 @@ fn icons() -> &'static Vec<Vec<Poly>> {
     I.get_or_init(|| SVG.iter().map(|s| parse_svg(s)).collect())
 }
 
+/// Parses the icon table now instead of on the first draw.
+pub fn warm() { icons(); }
+
 /// Draw slot's icon centred at (cx, cy), `size` px square (the 24-unit viewBox), stroke 1.5 units, round caps.
 pub fn draw(slot: usize, cx: f32, cy: f32, size: f32, color: Color) { stroke(&icons()[slot % 8], cx, cy, size, color, 1.5); }
 
