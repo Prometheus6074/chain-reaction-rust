@@ -1996,9 +1996,10 @@ async fn main() {
                 let badges = (!p.clocks.is_empty()) as u8 + nuke as u8;
                 let tb = base + 36. + 16. * badges as f32; // below the turn banner and the mode badges
                 let top = tb + if nuke { 26. } else { 0. } + if p.online.is_some() { 34. } else { 0. }; // + the always-reserved targeting bar / online hint + timer bar
-                let side = (w - 40.).min(h - top - 110.).max(200.);
-                let side = side - 16.; // the grid's card has 8 px padding all round
-                let board = Rect::new((w - side) / 2., top + 8., side, side);
+                let (aw, ah) = ((w - 208.).max(200.) - 16., (h - top - 110.).max(200.) - 16.); // the free area (room left for the combo / "left the game" panels), less the card's 8 px padding all round
+                let cs = (aw / p.g.cols as f32).min(ah / p.g.rows as f32); // square cells: the grid fills the area along whichever side runs out first
+                let (bw, bh) = (cs * p.g.cols as f32, cs * p.g.rows as f32);
+                let board = Rect::new((w - bw) / 2., top + 8. + (ah - bh) / 2., bw, bh); // centred in the free area
                 if p.born < 0. { p.born = now; }
                 p.low = st.low_gfx;
                 p.update(now, dt, board, &mut sfx);
@@ -2213,7 +2214,7 @@ async fn main() {
                     if nuke { badge(3, "Nuclear Reaction Mode", col(0xcc44ff, 0.75)); }
                 }
 
-                let by = board.y + side + 8. + 24.;
+                let by = board.y + board.h + 8. + 24.;
                 let hint = if let (true, Some(t)) = (nuke, &p.targeting) { Some(t.ability.target_hint(t.phase).to_string()) } else { None }; // clicking your own card cancels (the card says so)
                 let ha = ui::anim(0xB500, hint.is_some() as u8 as f32, 0.15, ui::EASE); // #nr-targeting-bar: opacity .15s, so the hint fades out with its last words
                 if let Some(s) = &hint { LAST_HINT.with(|l| *l.borrow_mut() = s.clone()); }
