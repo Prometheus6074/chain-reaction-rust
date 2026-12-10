@@ -1,8 +1,16 @@
-# Chain Reaction (Rust) - step 1
+# Chain Reaction (Rust)
 
-Run from this folder (audio/ is read relative to the working directory):
+## Build
 
-    cargo run --release
+Needs Rust (https://rustup.rs; on Windows choose the MSVC default, it will ask for the VS C++ Build Tools).
 
-Needs Rust (https://rustup.rs, choose the MSVC default on Windows 10; it will ask you to install the VS C++ Build Tools).
-`cargo test` runs the rules + AI tests.
+    cargo build --release
+
+The game is `target\release\chain-reaction.exe`. It is one self-contained file: fonts, icon and music are inside it,
+and there is no console window. Copy it anywhere and run it. Settings are saved to `settings.txt` next to the exe,
+so put it in a folder the player can write to (not Program Files).
+
+## Develop
+
+    cargo run          # debug build, keeps the console for errors
+    cargo test         # rules + AI tests

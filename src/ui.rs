@@ -355,7 +355,7 @@ pub fn card(x: f32, y: f32, w: f32, h: f32) {
 
 // ---- CSS-style transitions: a value that glides to its target over a duration along a cubic-bezier curve ----
 pub const EASE: [f32; 4] = [0.25, 0.1, 0.25, 1.]; // CSS `ease`, the default
-pub const EASE_OUT: [f32; 4] = [0., 0., 0.58, 1.];
+#[cfg(test)] pub const EASE_OUT: [f32; 4] = [0., 0., 0.58, 1.];
 pub const OVERSHOOT: [f32; 4] = [0.34, 1.56, 0.64, 1.]; // springs past the target, then settles
 pub const SMOOTH_OUT: [f32; 4] = [0.22, 1., 0.36, 1.];
 pub const FAST_IN: [f32; 4] = [0.4, 0., 1., 1.];
@@ -474,12 +474,6 @@ pub fn toggle(x: f32, y: f32, on: bool) -> bool {
     rrect_lines(x, y, w, h, 11., 1.5, lerpc(col(BORDER, 1.), col(PURPLE, 0.53), t));
     draw_circle(x + 10. + 18. * t, y + h / 2., 7., lerpc(col(DIM, 1.), col(PURPLE, 1.), t));
     clicked(x, y, w, h)
-}
-
-/// Labelled slider 0..1 with a 0-100 readout.
-pub fn slider(label: &str, x: f32, y: f32, w: f32, v: f32) -> f32 {
-    draw_text(label, x, y, 24., col(TEXT, 1.));
-    slider_at(x + 200., y - 8., w, v)
 }
 
 /// Bare track + knob + 0-100 readout, `ty` is the track's centre line.

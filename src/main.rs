@@ -1,3 +1,4 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")] // release build: no console window
 mod ai;
 mod game;
 mod icons;
@@ -57,6 +58,7 @@ const BG: u32 = 0x080810;
 const ORB_POS: [&[(f32, f32)]; 4] = [&[], &[(0., 0.)], &[(-6., -4.), (6., 4.)], &[(-5., -7.), (7., -1.), (-2., 8.)]];
 
 fn conf() -> Conf {
+    if let Some(d) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_owned())) { let _ = std::env::set_current_dir(d); } // settings.txt lives next to the exe, however it is launched
     Conf {
         window_title: "Chain Reaction".into(), window_width: 900, window_height: 820, fullscreen: Settings::load().fullscreen,
         icon: Some(macroquad::miniquad::conf::Icon { small: *include_bytes!("../assets/icon16.rgba"), medium: *include_bytes!("../assets/icon32.rgba"), big: *include_bytes!("../assets/icon64.rgba") }),
@@ -64,15 +66,15 @@ fn conf() -> Conf {
     }
 }
 
-// ---- audio: looping tracks streamed from disk, 0.6 s crossfade like the web version ----
+// ---- audio: looping tracks embedded in the exe, 0.6 s crossfade like the web version ----
 const FADE: f64 = 0.6;
-type Track = rodio::decoder::LoopedDecoder<std::io::BufReader<std::fs::File>>;
-const TRACKS: [&str; 3] = ["menu", "singleplayer", "multiplayer"];
+type Track = rodio::decoder::LoopedDecoder<std::io::Cursor<&'static [u8]>>;
+const TRACKS: [(&str, &[u8]); 3] = [("menu", include_bytes!("../audio/menu.ogg")), ("singleplayer", include_bytes!("../audio/singleplayer.ogg")), ("multiplayer", include_bytes!("../audio/multiplayer.ogg"))];
 fn open_track(track: &str) -> Result<Track, String> {
-    let f = std::fs::File::open(format!("audio/{track}.ogg")).map_err(|e| e.to_string())?;
-    rodio::Decoder::new_looped(std::io::BufReader::new(f)).map_err(|e| e.to_string())
+    let bytes = TRACKS.iter().find(|t| t.0 == track).ok_or("unknown track")?.1;
+    rodio::Decoder::new_looped(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())
 }
-// tracks opened during the intro's loading bar (the first play of each skips the 100-170 ms file open); a failed open is left for play() to report
+// tracks opened during the intro's loading bar, so the first play of each starts at once; a failed open is left for play() to report
 thread_local! { static OPENED: std::cell::RefCell<std::collections::HashMap<&'static str, Track>> = std::cell::RefCell::new(std::collections::HashMap::new()); }
 struct Music {
     _stream: Option<rodio::OutputStream>, handle: Option<rodio::OutputStreamHandle>,
@@ -90,11 +92,10 @@ impl Music {
         if self.cur.as_ref().map_or(false, |c| c.0 == track) { return; }
         if let Some((_, Some(s), _)) = self.cur.take() { let from = s.volume(); self.old.push((s, from, now)); }
         let Some(h) = &self.handle else { self.cur = Some((track, None, now)); return };
-        let path = format!("audio/{track}.ogg");
         let src = match OPENED.with(|o| o.borrow_mut().remove(track)) { Some(d) => Ok(d), None => open_track(track) };
         let sink = match (src, rodio::Sink::try_new(h)) {
             (Ok(src), Ok(sink)) => { sink.set_volume(0.); sink.append(src); Some(sink) }
-            (Err(e), _) => { eprintln!("{path}: {e}"); None }
+            (Err(e), _) => { eprintln!("audio {track}: {e}"); None }
             (_, Err(e)) => { eprintln!("audio: {e}"); None }
         };
         self.cur = Some((track, sink, now)); // set even on failure so it isn't retried every frame
@@ -120,7 +121,7 @@ fn load_step(i: usize) {
         0 => GLOW.with(|g| { g.borrow_mut().get_or_insert_with(glow_texture); }),
         1 => icons::warm(),
         2 => ui::warm_discs(),
-        3..=5 => { let t = TRACKS[i - 3]; if let Ok(d) = open_track(t) { OPENED.with(|o| o.borrow_mut().insert(t, d)); } }
+        3..=5 => { let t = TRACKS[i - 3].0; if let Ok(d) = open_track(t) { OPENED.with(|o| o.borrow_mut().insert(t, d)); } }
         n => ui::warm_glyphs(n - LOAD_FIXED),
     }
 }
